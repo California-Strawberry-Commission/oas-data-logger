@@ -31,6 +31,9 @@ class OtaBackgroundUpdater {
     // Called from the background task after each update attempt. May be
     // nullptr.
     ResultCallback onResult{nullptr};
+    // The first update attempt is deferred until this returns true. May be
+    // nullptr.
+    bool (*readyToStart)(){nullptr};
   };
 
   explicit OtaBackgroundUpdater(const OtaUpdater::Config& cfg,

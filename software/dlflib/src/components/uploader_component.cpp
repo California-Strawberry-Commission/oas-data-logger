@@ -257,6 +257,7 @@ void UploaderComponent::syncTask(void* arg) {
     DLFLIB_LOG_ERROR(
         "[UploaderComponent][syncTask] NO LOGGER. This should not happen. "
         "Terminating task");
+    uploaderComponent->initialSyncComplete_ = true;
     vTaskDelete(NULL);
   }
 
@@ -266,6 +267,7 @@ void UploaderComponent::syncTask(void* arg) {
     if (!root) {
       DLFLIB_LOG_ERROR(
           "[UploaderComponent][syncTask] No storage found. Terminating task");
+      uploaderComponent->initialSyncComplete_ = true;
       vTaskDelay(pdMS_TO_TICKS(1000));
       vTaskDelete(NULL);
     }
@@ -274,6 +276,7 @@ void UploaderComponent::syncTask(void* arg) {
       DLFLIB_LOG_ERROR(
           "[UploaderComponent][syncTask] Root is not dir. Terminating task");
       root.close();
+      uploaderComponent->initialSyncComplete_ = true;
       vTaskDelete(NULL);
     }
 
@@ -442,6 +445,7 @@ void UploaderComponent::syncTask(void* arg) {
                     numFailures);
 
     xEventGroupSetBits(uploaderComponent->syncEvent_, SYNC_COMPLETE);
+    uploaderComponent->initialSyncComplete_ = true;
 
     logger->waitForRunComplete();
   }

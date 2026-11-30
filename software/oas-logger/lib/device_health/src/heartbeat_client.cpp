@@ -130,6 +130,16 @@ void HeartbeatClient::taskEntry(void* arg) {
 }
 
 void HeartbeatClient::run() {
+  // Defer the first heartbeat until ready. Events recorded meanwhile are
+  // retained and sent with it.
+  if (config_.readyToSend && !config_.readyToSend()) {
+    EZLOG_INFO("[heartbeat] Deferring heartbeats until ready");
+    while (!config_.readyToSend()) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    EZLOG_INFO("[heartbeat] Ready, starting heartbeats");
+  }
+
   while (true) {
     sendNow();
 

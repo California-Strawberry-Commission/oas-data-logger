@@ -2,6 +2,8 @@
 
 #include <WiFi.h>
 
+#include "EzLog.h"
+
 namespace ota {
 
 OtaBackgroundUpdater::OtaBackgroundUpdater(const OtaUpdater::Config& cfg,
@@ -22,6 +24,15 @@ void OtaBackgroundUpdater::taskEntry(void* arg) {
 }
 
 void OtaBackgroundUpdater::run() {
+  // Defer the first attempt if needed
+  if (options_.readyToStart && !options_.readyToStart()) {
+    EZLOG_INFO("[OTA] Deferring background update until ready");
+    while (!options_.readyToStart()) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    EZLOG_INFO("[OTA] Ready, starting background update");
+  }
+
   while (true) {
     if (WiFi.status() != WL_CONNECTED) {
       vTaskDelay(pdMS_TO_TICKS(options_.wifiPollIntervalMs));

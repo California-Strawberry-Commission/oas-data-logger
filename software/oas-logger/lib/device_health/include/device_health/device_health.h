@@ -36,6 +36,9 @@ struct Config {
   // Returns the current application state. Called from the heartbeat task. May
   // be nullptr.
   int (*state)(){nullptr};
+  // Polled from the heartbeat task before the first periodic heartbeat, which
+  // is deferred until this returns true. May be nullptr.
+  bool (*readyToSend)(){nullptr};
   uint32_t intervalMs{5 * 60 * 1000};
   // Request timeout
   uint32_t timeoutMs{10 * 1000};

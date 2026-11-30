@@ -101,6 +101,14 @@ void DLFLogger::waitForSyncCompletion() {
   }
 }
 
+bool DLFLogger::isInitialSyncComplete() {
+  if (hasComponent<dlf::components::UploaderComponent>()) {
+    return getComponent<dlf::components::UploaderComponent>()
+        ->isInitialSyncComplete();
+  }
+  return true;
+}
+
 std::vector<run_handle_t> DLFLogger::getActiveRuns() {
   std::vector<run_handle_t> activeRuns;
   activeRuns.reserve(MAX_ACTIVE_RUNS);

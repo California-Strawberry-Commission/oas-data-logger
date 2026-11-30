@@ -6,6 +6,8 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 
+#include <atomic>
+
 #include "dlflib/auth/request_signer.h"
 #include "dlflib/components/component.h"
 
@@ -96,6 +98,12 @@ class UploaderComponent : public Component {
    */
   void waitForSyncCompletion();
 
+  /**
+   * Whether the background sync task has finished its first pass (or
+   * terminated) since boot.
+   */
+  bool isInitialSyncComplete() const { return initialSyncComplete_.load(); }
+
  private:
   enum WifiEvent {
     WLAN_READY = 1,
@@ -154,6 +162,8 @@ class UploaderComponent : public Component {
   // Serializes uploads between syncTask and partialRunUploadTask, which share
   // wifiClient_ and wifiClientSecure_
   SemaphoreHandle_t uploadMutex_{nullptr};
+  // Set once syncTask finishes its first pass or terminates
+  std::atomic<bool> initialSyncComplete_{false};
 };
 
 }  // namespace dlf::components
