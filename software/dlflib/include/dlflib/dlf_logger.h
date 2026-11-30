@@ -96,6 +96,12 @@ class DLFLogger : public dlf::components::Component,
 
   void waitForSyncCompletion();
 
+  /**
+   * Whether the uploader has finished its first sync pass since boot. True if
+   * there is no uploader component.
+   */
+  bool isInitialSyncComplete();
+
   EventBits_t waitForRunComplete(TickType_t ticksToWait = portMAX_DELAY) {
     if (!loggerEventGroup_) {
       return 0;

@@ -12,6 +12,8 @@
 
 namespace {
 
+constexpr uint32_t TLS_LOCK_TIMEOUT_MS{120 * 1000};
+
 // RAII guard for mbedtls sha256
 struct Sha256Guard {
   mbedtls_sha256_context ctx;
@@ -104,6 +106,14 @@ OtaUpdater::ManifestResult OtaUpdater::fetchLatestManifest() {
 
   // Create HTTPClient
   const bool useHttps{strcmp(parts.scheme, "https") == 0};
+  // Only one TLS session may exist at a time due to heap constraints.
+  // Must be declared before the clients so that the lock is released only after
+  // they are torn down.
+  dlf::util::TlsSessionLock tlsLock{"ota-manifest", useHttps,
+                                    pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+  if (!tlsLock) {
+    return manifestError("Timed out waiting for TLS session");
+  }
   auto wifiClient{dlf::util::createWiFiClient(useHttps, config_.caCert)};
   if (!wifiClient) {
     return manifestError("Failed to create WiFi client");
@@ -238,6 +248,17 @@ OtaUpdater::UpdateResult OtaUpdater::downloadAndUpdate(const Manifest& manifest,
   char firmwareUrl[512]{0};  // note: redirect URLs may be quite long
   if (!getFirmwareUrl(manifest.buildNumber, firmwareUrl, sizeof(firmwareUrl))) {
     return updateError("Failed to build firmware URL");
+  }
+
+  // Only one TLS session may exist at a time due to heap constraints. The lock
+  // is held across all redirect hops (which may switch to https regardless of
+  // the initial scheme, hence always secure) and the flash write.
+  // Must be declared before the clients so that it is released only after they
+  // are torn down.
+  dlf::util::TlsSessionLock tlsLock{"ota-firmware", /*secure=*/true,
+                                    pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+  if (!tlsLock) {
+    return updateError("Timed out waiting for TLS session");
   }
 
   // The WiFiClient must outlive the HTTPClient (whose guard calls end(), which

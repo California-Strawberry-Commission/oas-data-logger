@@ -6,6 +6,8 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 
+#include <atomic>
+
 #include "dlflib/auth/request_signer.h"
 #include "dlflib/components/component.h"
 
@@ -96,6 +98,12 @@ class UploaderComponent : public Component {
    */
   void waitForSyncCompletion();
 
+  /**
+   * Whether the background sync task has finished its first pass (or
+   * terminated) since boot.
+   */
+  bool isInitialSyncComplete() const { return initialSyncComplete_.load(); }
+
  private:
   enum WifiEvent {
     WLAN_READY = 1,
@@ -111,6 +119,10 @@ class UploaderComponent : public Component {
   void onWifiDisconnected(arduino_event_id_t event, arduino_event_info_t info);
   void onWifiConnected(arduino_event_id_t event, arduino_event_info_t info);
   WiFiClient* getWiFiClient(bool secure = true);
+  bool usesTls() const { return strncmp(endpointFmt_, "https", 5) == 0; }
+  // Stops the WiFi clients, freeing any TLS session kept alive for reuse. Call
+  // before releasing the TLS session lock.
+  void stopClients();
   WiFiClient* connectToEndpoint(const char* url, int maxRetries = 3,
                                 uint32_t retryDelayMs = 500);
   bool deleteRunDir(fs::File runDir, const char* runDirPath);
@@ -150,6 +162,8 @@ class UploaderComponent : public Component {
   // Serializes uploads between syncTask and partialRunUploadTask, which share
   // wifiClient_ and wifiClientSecure_
   SemaphoreHandle_t uploadMutex_{nullptr};
+  // Set once syncTask finishes its first pass or terminates
+  std::atomic<bool> initialSyncComplete_{false};
 };
 
 }  // namespace dlf::components

@@ -23,6 +23,8 @@
 #include <Wire.h>
 #include <dlflib/dlf_logger.h>
 
+#include <atomic>
+
 #include "BackendEndpoints.h"
 #include "DeviceAuth.h"
 #include "EzLog.h"
@@ -45,6 +47,10 @@ const bool ENABLE_OTA_UPDATE{true};
 // Max time to wait in offload mode for a background OTA download to finish
 // before sleeping
 const int OTA_OFFLOAD_WAIT_SECS{60};
+// OTA and heartbeats are deferred until the intial logger upload sync finishes,
+// as only one TLS session is active at a time. This is the max time to defer
+// OTA and heartbeats.
+const uint32_t TLS_DEFERRAL_MAX_WAIT_SECS{5 * 60};
 const bool ENABLE_CHUNKED_UPLOAD{true};
 const int WIFI_RECONNECT_INTERVAL_SECS{60};  // <= 0 means disabled
 const int HEARTBEAT_INTERVAL_SECS{300};      // <= 0 means disabled
@@ -119,6 +125,7 @@ TinyGPSPlus gps;
 ESP32Time rtc;
 WiFiManager wifiManager;
 dlf::DLFLogger logger{SD};
+std::atomic<bool> loggerInitialized{false};
 // Runtime state
 TaskHandle_t gpsTaskHandle{NULL};
 dlf::run_handle_t runHandle{0};
@@ -162,6 +169,7 @@ void handleWaitWifiState();
 void handleOtaUpdate();
 ota::OtaUpdater::Config buildOtaConfig();
 void startBackgroundOta();
+bool initialLoggerSyncDone();
 void waitForBackgroundOta(uint32_t timeoutMs);
 device_health::Config buildHeartbeatConfig();
 void handleWaitGpsState();
@@ -401,8 +409,8 @@ void provisionDevice() {
   }
   endpoints.resolve(deviceEnv);
 
-  EZLOG_INFO("Device provisioning verified. Env: %s (%s)",
-             endpoints.env(), endpoints.baseUrl());
+  EZLOG_INFO("Device provisioning verified. Env: %s (%s)", endpoints.env(),
+             endpoints.baseUrl());
 }
 
 void transitionToState(SystemState newState) {
@@ -542,12 +550,18 @@ ota::OtaUpdater::Config buildOtaConfig() {
   return otaConfig;
 }
 
+bool initialLoggerSyncDone() {
+  return (loggerInitialized && logger.isInitialSyncComplete()) ||
+         millis() > TLS_DEFERRAL_MAX_WAIT_SECS * 1000;
+}
+
 void startBackgroundOta() {
   if (!ENABLE_OTA_UPDATE || otaBackgroundUpdater) {
     return;
   }
 
   ota::OtaBackgroundUpdater::Options options;
+  options.readyToStart = initialLoggerSyncDone;
   options.onResult = [](const ota::OtaUpdater::UpdateResult& res) {
     if (res.ok && res.updateApplied) {
       EZLOG_INFO("[OTA] Build %d staged and will be installed on next boot.",
@@ -600,6 +614,7 @@ device_health::Config buildHeartbeatConfig() {
   // Reads currentState without taking stateMutex, since a stale value is
   // harmless here.
   config.state = [] { return static_cast<int>(currentState); };
+  config.readyToSend = initialLoggerSyncDone;
   config.intervalMs = HEARTBEAT_INTERVAL_SECS * 1000;
   return config;
 }
@@ -772,6 +787,7 @@ void initializeDLFLogger() {
   options.partialRunUploadIntervalSecs =
       LOGGER_PARTIAL_RUN_UPLOAD_INTERVAL_SECS;
   logger.syncTo(endpoints.uploadEndpointFmt(), deviceUid, options).begin();
+  loggerInitialized = true;
 
   EZLOG_INFO("DLF logger initialized");
 }

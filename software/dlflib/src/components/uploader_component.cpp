@@ -8,6 +8,12 @@
 
 namespace dlf::components {
 
+namespace {
+
+constexpr uint32_t TLS_LOCK_TIMEOUT_MS{30 * 1000};
+
+}  // namespace
+
 UploaderComponent::UploaderComponent(fs::FS& fs, const char* fsDir,
                                      const char* endpointFmt,
                                      const char* deviceUid,
@@ -251,6 +257,7 @@ void UploaderComponent::syncTask(void* arg) {
     DLFLIB_LOG_ERROR(
         "[UploaderComponent][syncTask] NO LOGGER. This should not happen. "
         "Terminating task");
+    uploaderComponent->initialSyncComplete_ = true;
     vTaskDelete(NULL);
   }
 
@@ -260,6 +267,7 @@ void UploaderComponent::syncTask(void* arg) {
     if (!root) {
       DLFLIB_LOG_ERROR(
           "[UploaderComponent][syncTask] No storage found. Terminating task");
+      uploaderComponent->initialSyncComplete_ = true;
       vTaskDelay(pdMS_TO_TICKS(1000));
       vTaskDelete(NULL);
     }
@@ -268,6 +276,7 @@ void UploaderComponent::syncTask(void* arg) {
       DLFLIB_LOG_ERROR(
           "[UploaderComponent][syncTask] Root is not dir. Terminating task");
       root.close();
+      uploaderComponent->initialSyncComplete_ = true;
       vTaskDelete(NULL);
     }
 
@@ -369,13 +378,23 @@ void UploaderComponent::syncTask(void* arg) {
       bool uploadSuccess{false};
       {
         dlf::util::MutexLock uploadLock{uploaderComponent->uploadMutex_};
-        uploadSuccess =
-            uploaderComponent->options_.enableChunkedUpload
-                ? uploaderComponent->uploadRunChunked(runDir, runDir.name(),
-                                                      /*isActive=*/false,
-                                                      /*finalize=*/true)
-                : uploaderComponent->uploadRun(runDir, runDir.name(),
-                                               /*isActive=*/false);
+        // Only one TLS session may exist at a time due to heap constraints.
+        // Skip upload if another session is holding the lock.
+        // Lock order: uploadMutex_ -> TLS session lock -> RunLogFilesLock
+        dlf::util::TlsSessionLock tlsLock{"UploaderComponent::syncTask",
+                                          uploaderComponent->usesTls(),
+                                          pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+        if (tlsLock) {
+          uploadSuccess =
+              uploaderComponent->options_.enableChunkedUpload
+                  ? uploaderComponent->uploadRunChunked(runDir, runDir.name(),
+                                                        /*isActive=*/false,
+                                                        /*finalize=*/true)
+                  : uploaderComponent->uploadRun(runDir, runDir.name(),
+                                                 /*isActive=*/false);
+          // Free the TLS session before releasing the lock
+          uploaderComponent->stopClients();
+        }
       }
       if (!uploadSuccess) {
         DLFLIB_LOG_ERROR("[UploaderComponent][syncTask] Upload failed");
@@ -426,6 +445,7 @@ void UploaderComponent::syncTask(void* arg) {
                     numFailures);
 
     xEventGroupSetBits(uploaderComponent->syncEvent_, SYNC_COMPLETE);
+    uploaderComponent->initialSyncComplete_ = true;
 
     logger->waitForRunComplete();
   }
@@ -488,6 +508,18 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
       // run's LogFiles so that SD card writes aren't blocked while waiting.
       dlf::util::MutexLock uploadLock{uploaderComponent->uploadMutex_};
 
+      // Only one TLS session may exist at a time due to heap constraints.
+      // Lock order: uploadMutex_ -> TLS session lock -> RunLogFilesLock
+      dlf::util::TlsSessionLock tlsLock{
+          "UploaderComponent::partialRunUploadTask",
+          uploaderComponent->usesTls(), pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+      if (!tlsLock) {
+        DLFLIB_LOG_WARNING(
+            "[UploaderComponent][partialRunUploadTask] TLS lock unavailable. "
+            "Skipping until next interval.");
+        continue;
+      }
+
       // Manually flush the log files for the run. This updates the log file
       // headers.
       run->flushLogFiles();
@@ -515,6 +547,8 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
                     /*finalize=*/false, run->elapsedSecs())
               : uploaderComponent->uploadRun(runDir, runDir.name(),
                                              /*isActive=*/true);
+      // Free the TLS session before releasing the lock
+      uploaderComponent->stopClients();
       if (uploadSuccess) {
         DLFLIB_LOG_INFO(
             "[UploaderComponent][partialRunUploadTask] Upload successful");
@@ -528,10 +562,21 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
   }
 }
 
+void UploaderComponent::stopClients() {
+  if (wifiClientSecure_) {
+    wifiClientSecure_->stop();
+  }
+  if (wifiClient_) {
+    wifiClient_->stop();
+  }
+}
+
 WiFiClient* UploaderComponent::getWiFiClient(bool secure) {
   if (secure) {
     if (!wifiClientSecure_) {
-      wifiClientSecure_ = dlf::util::make_unique<WiFiClientSecure>();
+      // See SafeWiFiClientSecure for why plain WiFiClientSecure isn't used
+      wifiClientSecure_ =
+          dlf::util::make_unique<dlf::util::SafeWiFiClientSecure>();
       if (options_.caCert != nullptr) {
         wifiClientSecure_->setCACert(options_.caCert);
       } else {
