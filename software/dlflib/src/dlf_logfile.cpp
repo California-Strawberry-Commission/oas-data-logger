@@ -290,18 +290,21 @@ LogFile::LogFile(
       xStreamBufferCreate(DLF_LOGFILE_BUFFER_SIZE, DLF_SD_BLOCK_WRITE_SIZE);
   if (stream_ == nullptr) {
     state_ = STREAM_CREATE_ERROR;
+    logCreateError("Failed to create stream buffer");
     return;
   }
 
   syncSemaphore_ = xSemaphoreCreateCounting(1, 0);
   if (syncSemaphore_ == nullptr) {
     state_ = SYNC_CREATE_ERROR;
+    logCreateError("Failed to create sync semaphore");
     return;
   }
 
   fileMutex_ = xSemaphoreCreateMutex();
   if (fileMutex_ == nullptr) {
     state_ = SYNC_CREATE_ERROR;
+    logCreateError("Failed to create file mutex");
     return;
   }
 
@@ -309,6 +312,7 @@ LogFile::LogFile(
   file_ = fs_.open(filename_, "w", true);
   if (!file_) {
     state_ = FILE_OPEN_ERROR;
+    logCreateError("Failed to open file");
     return;
   }
 
@@ -320,11 +324,19 @@ LogFile::LogFile(
   // vfs/fatfs/sdmmc operations)
   if (xTaskCreate(taskFlusher, "Flusher", 8192, this, 5, NULL) != pdTRUE) {
     state_ = FLUSHER_CREATE_ERROR;
+    file_.close();
+    logCreateError("Failed to create flusher task");
     return;
   }
 
   // Initialize logfile
   writeHeader(streamType);
+}
+
+void LogFile::logCreateError(const char* reason) {
+  DLFLIB_LOG_ERROR(
+      "[LogFile] %s for %s (state %d, free heap=%u, largest free block=%u)",
+      reason, filename_, (int)state_, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 }
 
 /**
@@ -394,9 +406,17 @@ void LogFile::close() {
   DLFLIB_LOG_INFO("[LogFile] Logfile closed cleanly");
 }
 
-void LogFile::lock() { xSemaphoreTake(fileMutex_, portMAX_DELAY); }
+void LogFile::lock() {
+  if (fileMutex_ != nullptr) {
+    xSemaphoreTake(fileMutex_, portMAX_DELAY);
+  }
+}
 
-void LogFile::unlock() { xSemaphoreGive(fileMutex_); }
+void LogFile::unlock() {
+  if (fileMutex_ != nullptr) {
+    xSemaphoreGive(fileMutex_);
+  }
+}
 
 void LogFile::writeHeader(dlf_stream_type_e streamType) {
   dlf_logfile_header_t h;

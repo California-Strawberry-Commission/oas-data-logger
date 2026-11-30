@@ -298,25 +298,26 @@ void UploaderComponent::syncTask(void* arg) {
       dlf::util::joinPath(runDirPath, sizeof(runDirPath),
                           uploaderComponent->fsDir_, runDir.name());
 
-      // Detect lockfile (indicates an active run) and upload marker file
-      // (indicates that the run has already been uploaded)
+      // Detect lockfile (indicates an active run), upload marker file
+      // (indicates that the run has already been uploaded), and metafile
+      // (indicates that the run actually has been created)
       bool lockfileFound = false;
       bool uploadMarkerFound = false;
+      bool metafileFound = false;
 
       while (fs::File file = runDir.openNextFile()) {
         const bool isLockfile = !strcmp(file.name(), LOCKFILE_NAME);
         const bool isUploadMarker =
             !strcmp(file.name(), UPLOAD_MARKER_FILE_NAME);
+        const bool isMetafile = !strcmp(file.name(), METAFILE_NAME);
         file.close();
 
         if (isLockfile) {
           lockfileFound = true;
           break;
         }
-        if (isUploadMarker) {
-          uploadMarkerFound = true;
-          break;
-        }
+        uploadMarkerFound = uploadMarkerFound || isUploadMarker;
+        metafileFound = metafileFound || isMetafile;
       }
 
       // Skip uploading active run
@@ -324,6 +325,16 @@ void UploaderComponent::syncTask(void* arg) {
         DLFLIB_LOG_INFO(
             "[UploaderComponent][syncTask] %s is active and/or incomplete. "
             "Skipping",
+            runDirPath);
+        runDir.close();
+        continue;
+      }
+
+      // Skip run still being initialized
+      if (!metafileFound) {
+        DLFLIB_LOG_INFO(
+            "[UploaderComponent][syncTask] %s has no metafile (run may still "
+            "be initializing). Skipping",
             runDirPath);
         runDir.close();
         continue;
@@ -657,7 +668,7 @@ bool UploaderComponent::uploadRunChunked(fs::File runDir, const char* runUuid,
     uint32_t& nextByteOffset;
   };
   FileEntry entries[] = {
-      {"meta.dlf", metaNextChunkNum, metaNextByteOffset},
+      {METAFILE_NAME, metaNextChunkNum, metaNextByteOffset},
       {"event.dlf", eventNextChunkNum, eventNextByteOffset},
       {"polled.dlf", polledNextChunkNum, polledNextByteOffset},
   };
@@ -672,7 +683,10 @@ bool UploaderComponent::uploadRunChunked(fs::File runDir, const char* runUuid,
     // Open the file
     char filePath[128];
     dlf::util::joinPath(filePath, sizeof(filePath), runDirPath, filename);
-    fs::File file = fs_.open(filePath, "r");
+    fs::File file;
+    if (fs_.exists(filePath)) {
+      file = fs_.open(filePath, "r");
+    }
     if (!file) {
       DLFLIB_LOG_INFO(
           "[UploaderComponent][uploadRunChunked] %s not found, skipping",
@@ -753,7 +767,8 @@ bool UploaderComponent::uploadRunChunked(fs::File runDir, const char* runUuid,
     DLFLIB_LOG_WARNING(
         "[UploaderComponent][uploadRunChunked] No files to finalize for %s",
         runUuid);
-    return true;
+    // Treat as a failure so that retention does not delete the run
+    return false;
   }
 
   // A file that was missing, so we log that this occurred.
@@ -836,6 +851,9 @@ bool UploaderComponent::loadUploadProgress(const char* progressFilePath,
                                            uint32_t& polledNextByteOffset,
                                            uint32_t& eventNextChunkNum,
                                            uint32_t& eventNextByteOffset) {
+  if (!fs_.exists(progressFilePath)) {
+    return false;
+  }
   fs::File progressFile = fs_.open(progressFilePath, "r");
   if (!progressFile) {
     return false;

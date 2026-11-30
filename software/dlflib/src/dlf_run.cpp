@@ -131,7 +131,7 @@ void Run::createMetafile(const Encodable& meta) {
 #endif
 
   char metaPath[128];
-  dlf::util::joinPath(metaPath, sizeof(metaPath), runDir_, "meta.dlf");
+  dlf::util::joinPath(metaPath, sizeof(metaPath), runDir_, METAFILE_NAME);
   fs::File metaFile = fs_.open(metaPath, "w", true);
 
   metaFile.write(reinterpret_cast<uint8_t*>(&h.magic), sizeof(h.magic));
@@ -160,8 +160,17 @@ void Run::createLogfile(dlf_stream_type_e t) {
       handles.push_back(stream->createHandle(tickInterval_, idx++));
     }
   }
-  logFiles_.push_back(
-      dlf::util::make_unique<LogFile>(std::move(handles), t, runDir_, fs_));
+  auto logFile =
+      dlf::util::make_unique<LogFile>(std::move(handles), t, runDir_, fs_);
+  if (logFile->state() < 0) {
+    const char* streamTypeStr = dlf::datastream::streamTypeToString(t);
+    DLFLIB_LOG_ERROR(
+        "[Run] Failed to create %s logfile (state %d). %s data will NOT be "
+        "recorded for run %s",
+        streamTypeStr ? streamTypeStr : "unknown", (int)logFile->state(),
+        streamTypeStr ? streamTypeStr : "unknown", uuid_);
+  }
+  logFiles_.push_back(std::move(logFile));
 }
 
 void Run::taskSampler(void* arg) {

@@ -96,6 +96,12 @@ class LogFile {
    */
   void unlock();
 
+  /**
+   * Current state. Negative values indicate that construction failed and
+   * nothing will be logged to this file.
+   */
+  dlf_file_state_e state() const { return state_; }
+
  private:
   /**
    * @brief Task responsible for writing data to SD
@@ -139,6 +145,8 @@ class LogFile {
    */
   void closeFile();
 
+  void logCreateError(const char* reason);
+
   /**
    * @brief Data stream handles logged by this logfile
    */
@@ -153,10 +161,10 @@ class LogFile {
    * @brief Streambuffer responsible for transferring data from sampler task to
    * file writer task
    */
-  StreamBufferHandle_t stream_;
+  StreamBufferHandle_t stream_{nullptr};
   dlf_file_state_e state_;
-  SemaphoreHandle_t syncSemaphore_;
-  SemaphoreHandle_t fileMutex_;
+  SemaphoreHandle_t syncSemaphore_{nullptr};
+  SemaphoreHandle_t fileMutex_{nullptr};
   dlf_tick_t lastTick_;
   // Tracks file end position to prevent truncation on close. This is also the
   // offset of the next write.
