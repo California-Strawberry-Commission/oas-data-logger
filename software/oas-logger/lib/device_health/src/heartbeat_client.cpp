@@ -12,6 +12,8 @@
 
 namespace {
 
+constexpr uint32_t TLS_LOCK_TIMEOUT_MS{15 * 1000};
+
 // RTC_NOINIT memory survives resets where the device stays powered (software
 // resets, panics), but contents are garbage after power off then power on. The
 // `magic` field is used to check that RTC_NOINIT memory is valid.
@@ -241,6 +243,16 @@ bool HeartbeatClient::send() {
 
   // Send request
   const bool useHttps{strncmp(config_.endpoint, "https", 5) == 0};
+  // Only one TLS session may exist at a time due to heap constraints. Skip this
+  // heartbeat if another session is holding the lock. Unacknowledged events are
+  // retained and sent with the next heartbeat. Must be declared before the
+  // clients so that it is released after they are torn down.
+  dlf::util::TlsSessionLock tlsLock{"heartbeat", useHttps,
+                                    pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+  if (!tlsLock) {
+    EZLOG_WARN("[heartbeat] Skipping heartbeat: TLS lock unavailable");
+    return false;
+  }
   auto wifiClient{dlf::util::createWiFiClient(useHttps, config_.caCert)};
   if (!wifiClient) {
     EZLOG_WARN("[heartbeat] Failed to create WiFi client");

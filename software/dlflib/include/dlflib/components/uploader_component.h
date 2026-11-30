@@ -111,6 +111,10 @@ class UploaderComponent : public Component {
   void onWifiDisconnected(arduino_event_id_t event, arduino_event_info_t info);
   void onWifiConnected(arduino_event_id_t event, arduino_event_info_t info);
   WiFiClient* getWiFiClient(bool secure = true);
+  bool usesTls() const { return strncmp(endpointFmt_, "https", 5) == 0; }
+  // Stops the WiFi clients, freeing any TLS session kept alive for reuse. Call
+  // before releasing the TLS session lock.
+  void stopClients();
   WiFiClient* connectToEndpoint(const char* url, int maxRetries = 3,
                                 uint32_t retryDelayMs = 500);
   bool deleteRunDir(fs::File runDir, const char* runDirPath);
