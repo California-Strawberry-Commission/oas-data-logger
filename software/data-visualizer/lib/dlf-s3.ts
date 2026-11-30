@@ -21,22 +21,47 @@ export class BufferAdapter extends Adapter {
     super();
   }
 
+  get hasMeta(): boolean {
+    return this._meta !== null;
+  }
+  get hasPolled(): boolean {
+    return this._polled !== null;
+  }
+  get hasEvents(): boolean {
+    return this._events !== null;
+  }
+
   get metaDlfBytes(): Promise<Uint8Array> {
-    return Promise.resolve(this._meta!);
+    return BufferAdapter.requireBuffer(this._meta);
   }
   get polledDlfBytes(): Promise<Uint8Array> {
-    return Promise.resolve(this._polled!);
+    return BufferAdapter.requireBuffer(this._polled);
   }
   get eventDlfBytes(): Promise<Uint8Array> {
-    return Promise.resolve(this._events!);
+    return BufferAdapter.requireBuffer(this._events);
   }
 
-  override async getPolledData(startTick = 0n, endTick: bigint | null = null) {
-    return this._polled === null ? [] : super.getPolledData(startTick, endTick);
+  override async getPolledData(
+    ...args: Parameters<Adapter["getPolledData"]>
+  ): ReturnType<Adapter["getPolledData"]> {
+    if (!this._polled) {
+      return [];
+    }
+    return super.getPolledData(...args);
   }
 
-  override async getEventData() {
-    return this._events === null ? [] : super.getEventData();
+  override async getEventData(): ReturnType<Adapter["getEventData"]> {
+    if (!this._events) {
+      return [];
+    }
+    return super.getEventData();
+  }
+
+  private static requireBuffer(buf: Buffer | null): Promise<Uint8Array> {
+    if (!buf) {
+      return Promise.reject(new Error("Buffer not present"));
+    }
+    return Promise.resolve(buf);
   }
 }
 

@@ -11,6 +11,7 @@
   std::chrono::duration<TickType_t, std::ratio<1, configTICK_RATE_HZ>>
 #define LOCKFILE_NAME "LOCK"
 #define UPLOAD_MARKER_FILE_NAME "UPLOADED"
+#define METAFILE_NAME "meta.dlf"
 
 // Comment out the following to remove debug messaging
 // #define DEBUG Serial
