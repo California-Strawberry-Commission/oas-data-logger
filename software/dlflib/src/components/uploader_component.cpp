@@ -574,7 +574,9 @@ void UploaderComponent::stopClients() {
 WiFiClient* UploaderComponent::getWiFiClient(bool secure) {
   if (secure) {
     if (!wifiClientSecure_) {
-      wifiClientSecure_ = dlf::util::make_unique<WiFiClientSecure>();
+      // See SafeWiFiClientSecure for why plain WiFiClientSecure isn't used
+      wifiClientSecure_ =
+          dlf::util::make_unique<dlf::util::SafeWiFiClientSecure>();
       if (options_.caCert != nullptr) {
         wifiClientSecure_->setCACert(options_.caCert);
       } else {

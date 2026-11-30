@@ -139,6 +139,11 @@ void HeartbeatClient::run() {
     }
     EZLOG_INFO("[heartbeat] Ready, starting heartbeats");
   }
+  // Clear any notification left by a Wi-Fi connection during deferral. The
+  // first heartbeat is sent right below anyway, and a pending notification
+  // would make a skipped first heartbeat retry immediately instead of after
+  // intervalMs.
+  ulTaskNotifyTake(pdTRUE, 0);
 
   while (true) {
     sendNow();
