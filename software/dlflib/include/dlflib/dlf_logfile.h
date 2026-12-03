@@ -162,7 +162,7 @@ class LogFile {
    * file writer task
    */
   StreamBufferHandle_t stream_{nullptr};
-  dlf_file_state_e state_;
+  volatile dlf_file_state_e state_;
   SemaphoreHandle_t syncSemaphore_{nullptr};
   SemaphoreHandle_t fileMutex_{nullptr};
   dlf_tick_t lastTick_;

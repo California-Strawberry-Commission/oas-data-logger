@@ -246,8 +246,14 @@ void UploaderComponent::waitForSyncCompletion() {
 }
 
 /**
- * This task scans the SD card to find completed runs that have not yet been
- * uploaded, and uploads their data.
+ * This task attempts to upload completed (not active) runs that have not yet
+ * been uploaded.
+ *
+ * 1. Scans the SD card to find completed runs that have not yet been uploaded
+ * 2. Locks mutexes (uploadMutex_, then TLS session lock)
+ * 3. Uploads the run's data
+ * 4. Based on the run retention policy, either marks the run as uploaded, or
+ * deletes the run from SD
  */
 void UploaderComponent::syncTask(void* arg) {
   UploaderComponent* uploaderComponent = static_cast<UploaderComponent*>(arg);
@@ -283,7 +289,6 @@ void UploaderComponent::syncTask(void* arg) {
     // Wait for wifi to be connected
     xEventGroupWaitBits(uploaderComponent->wifiEvent_, WLAN_READY, pdFALSE,
                         pdTRUE, portMAX_DELAY);
-
     DLFLIB_LOG_INFO("[UploaderComponent][syncTask] WLAN ready");
 
     xEventGroupClearBits(uploaderComponent->syncEvent_, SYNC_COMPLETE);
@@ -377,13 +382,15 @@ void UploaderComponent::syncTask(void* arg) {
 
       bool uploadSuccess{false};
       {
+        // Wait for any upload by partialRunUploadTask to finish
         dlf::util::MutexLock uploadLock{uploaderComponent->uploadMutex_};
         // Only one TLS session may exist at a time due to heap constraints.
         // Skip upload if another session is holding the lock.
-        // Lock order: uploadMutex_ -> TLS session lock -> RunLogFilesLock
         dlf::util::TlsSessionLock tlsLock{"UploaderComponent::syncTask",
                                           uploaderComponent->usesTls(),
                                           pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+        // Note: only closed runs reach here, so no run locks are needed.
+
         if (tlsLock) {
           uploadSuccess =
               uploaderComponent->options_.enableChunkedUpload
@@ -452,8 +459,11 @@ void UploaderComponent::syncTask(void* arg) {
 }
 
 /**
- * This task attempts to upload data for currently active runs at a regular
+ * This task attempts to upload data for currently active run(s) at a regular
  * interval.
+ *
+ * 1. Locks mutexes (uploadMutex_, then TLS session lock)
+ * 2. For each active run, lock the run's log files then upload the run's data
  */
 void UploaderComponent::partialRunUploadTask(void* arg) {
   UploaderComponent* uploaderComponent = static_cast<UploaderComponent*>(arg);
@@ -489,62 +499,55 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
                         pdTRUE, portMAX_DELAY);
     DLFLIB_LOG_INFO("[UploaderComponent][partialRunUploadTask] WLAN ready");
 
-    // Start partial run upload
-    for (run_handle_t h : logger->getActiveRuns()) {
-      Run* run = logger->getRun(h);
-      if (!run) {
-        DLFLIB_LOG_WARNING(
-            "[UploaderComponent][partialRunUploadTask] Invalid run handle. "
-            "Skipping");
-        continue;
-      }
+    if (!logger->hasActiveRun()) {
+      continue;
+    }
 
+    // Wait for any upload by syncTask to finish
+    dlf::util::MutexLock uploadLock{uploaderComponent->uploadMutex_};
+    // Only one TLS session may exist at a time due to heap constraints.
+    // Skip upload if another session is holding the lock.
+    dlf::util::TlsSessionLock tlsLock{"UploaderComponent::partialRunUploadTask",
+                                      uploaderComponent->usesTls(),
+                                      pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+
+    if (!tlsLock) {
+      DLFLIB_LOG_WARNING(
+          "[UploaderComponent][partialRunUploadTask] TLS lock unavailable. "
+          "Skipping until next interval.");
+      continue;
+    }
+
+    logger->forEachActiveRun([uploaderComponent](Run& run) {
       DLFLIB_LOG_INFO(
           "[UploaderComponent][partialRunUploadTask] Attempting upload for "
           "active run %s",
-          run->uuid());
+          run.uuid());
 
-      // Wait for any upload by syncTask to finish. Taken before locking the
-      // run's LogFiles so that SD card writes aren't blocked while waiting.
-      dlf::util::MutexLock uploadLock{uploaderComponent->uploadMutex_};
+      // Manually flush the log files for the run in order to update the log
+      // file headers
+      run.flushLogFiles();
 
-      // Only one TLS session may exist at a time due to heap constraints.
-      // Lock order: uploadMutex_ -> TLS session lock -> RunLogFilesLock
-      dlf::util::TlsSessionLock tlsLock{
-          "UploaderComponent::partialRunUploadTask",
-          uploaderComponent->usesTls(), pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
-      if (!tlsLock) {
-        DLFLIB_LOG_WARNING(
-            "[UploaderComponent][partialRunUploadTask] TLS lock unavailable. "
-            "Skipping until next interval.");
-        continue;
-      }
-
-      // Manually flush the log files for the run. This updates the log file
-      // headers.
-      run->flushLogFiles();
-
-      // Acquire locks on run's LogFiles to avoid conflict with SD card writes
-      // when uploading.
+      // Block SD card writes to the run's log files while uploading them
       RunLogFilesLock lock(run);
 
       char runDirPath[128];
       dlf::util::joinPath(runDirPath, sizeof(runDirPath),
-                          uploaderComponent->fsDir_, run->uuid());
+                          uploaderComponent->fsDir_, run.uuid());
       fs::File runDir = uploaderComponent->fs_.open(runDirPath);
       if (!runDir || !runDir.isDirectory()) {
         DLFLIB_LOG_WARNING(
             "[UploaderComponent][partialRunUploadTask] Invalid run dir %s. "
             "Skipping.",
             runDirPath);
-        continue;
+        return;
       }
 
       bool uploadSuccess =
           uploaderComponent->options_.enableChunkedUpload
               ? uploaderComponent->uploadRunChunked(
                     runDir, runDir.name(), /*isActive=*/true,
-                    /*finalize=*/false, run->elapsedSecs())
+                    /*finalize=*/false, run.elapsedSecs())
               : uploaderComponent->uploadRun(runDir, runDir.name(),
                                              /*isActive=*/true);
       // Free the TLS session before releasing the lock
@@ -558,7 +561,7 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
       }
 
       runDir.close();
-    }
+    });
   }
 }
 
