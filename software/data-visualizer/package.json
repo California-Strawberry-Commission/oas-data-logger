@@ -18,6 +18,7 @@
     "provision-device": "tsx scripts/provision-device.ts",
     "release-firmware": "tsx scripts/release-firmware.ts",
     "update-firmware": "tsx scripts/update-firmware.ts",
+    "show-crash": "tsx scripts/show-crash.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
