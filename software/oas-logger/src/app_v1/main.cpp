@@ -144,6 +144,9 @@ const gpio_num_t PIN_SD_D1{GPIO_NUM_1};   // Data 1 (for 4-bit mode)
 const gpio_num_t PIN_SD_D2{GPIO_NUM_7};   // Data 2 (for 4-bit mode)
 const gpio_num_t PIN_SD_D3{GPIO_NUM_6};   // Data 3 (for 4-bit mode)
 
+// SD Configuration
+constexpr uint8_t SD_MAX_OPEN_FILES{8};
+
 // GPS Power and Control Pins (TESTED AND WORKING)
 const gpio_num_t PIN_GPS_ENABLE{
     GPIO_NUM_18};  // Power enable for GPS module (same as SD card enable)
@@ -524,19 +527,21 @@ void handleWaitSdState() {
 
   // Try 1-bit mode first (more reliable)
   EZLOG_INFO("Trying 1-bit mode...");
-  if (SD_MMC.begin("/sdcard", true)) {  // true = use 1-bit mode
+  if (SD_MMC.begin("/sdcard", true, false, BOARD_MAX_SDMMC_FREQ,
+                   SD_MAX_OPEN_FILES)) {
     EZLOG_INFO("SD card connected via SDIO (1-bit mode)");
 
     // Optionally try 4-bit mode
     SD_MMC.end();
     delay(100);
     EZLOG_INFO("Now trying 4-bit mode...");
-    if (SD_MMC.begin("/sdcard", true, false,
-                     SDMMC_FREQ_DEFAULT)) {  // false = 4-bit mode
+    if (SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT,
+                     SD_MAX_OPEN_FILES)) {
       EZLOG_INFO("SD card connected via SDIO (4-bit mode)");
     } else {
       EZLOG_WARN("4-bit failed, falling back to 1-bit");
-      SD_MMC.begin("/sdcard", true);
+      SD_MMC.begin("/sdcard", true, false, BOARD_MAX_SDMMC_FREQ,
+                   SD_MAX_OPEN_FILES);
     }
     transitionToState(SystemState::WAIT_WIFI);
   } else {
