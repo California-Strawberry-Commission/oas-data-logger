@@ -536,7 +536,7 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
         DLFLIB_LOG_WARNING(
             "[UploaderComponent][partialRunUploadTask] Invalid run dir %s. "
             "Skipping.",
-            runDir.name());
+            runDirPath);
         continue;
       }
 

@@ -75,6 +75,10 @@ const gpio_num_t PIN_SD_MOSI{USE_LEGACY_GPIO_CONFIG ? GPIO_NUM_33
 const gpio_num_t PIN_SD_MISO{USE_LEGACY_GPIO_CONFIG ? GPIO_NUM_32
                                                     : GPIO_NUM_22};
 const gpio_num_t PIN_SD_CS{GPIO_NUM_14};
+
+// SD
+const uint8_t SD_MAX_OPEN_FILES{8};
+
 // GPS
 const int I2C_ADDR_GPS{0x10};
 const gpio_num_t PIN_GPS_WAKE{GPIO_NUM_32};
@@ -433,7 +437,7 @@ void handleWaitSdState() {
   SPI.setDataMode(SPI_MODE0);
   SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
 
-  if (SD.begin(PIN_SD_CS)) {
+  if (SD.begin(PIN_SD_CS, SPI, 4000000, "/sd", SD_MAX_OPEN_FILES)) {
     EZLOG_INFO("SD card connected");
     transitionToState(SystemState::WAIT_WIFI);
     return;
