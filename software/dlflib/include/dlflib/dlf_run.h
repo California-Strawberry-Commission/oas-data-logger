@@ -33,21 +33,17 @@ class Run {
   }
 
   /**
-   * Force a manual flush of log files.
+   * Force a manual flush of log files (updates their headers). Only call from
+   * within DLFLogger::forEachActiveRun, so the run cannot be closed meanwhile.
    */
   void flushLogFiles();
 
-  /**
-   * Acquire locks on all log files.
-   */
-  void lockAllLogFiles();
+ private:
+  friend class RunLogFilesLock;
 
-  /**
-   * Release locks on all log files.
-   */
+  void lockAllLogFiles();
   void unlockAllLogFiles();
 
- private:
   static void taskSampler(void* arg);
 
   void createLockfile();
@@ -69,33 +65,21 @@ class Run {
 };
 
 /**
- * RAII guard for locking and unlocking all LogFile mutexes for a specific Run.
+ * RAII guard that holds all of a Run's LogFile mutexes, blocking SD writes
+ * (e.g. while the run's files are uploaded). Only use within
+ * DLFLogger::forEachActiveRun, so the run cannot be closed meanwhile.
  */
 class RunLogFilesLock {
  public:
-  explicit RunLogFilesLock(Run* run) : run_(run) {
-    if (run_) {
-      run_->lockAllLogFiles();
-    }
-  }
+  explicit RunLogFilesLock(Run& run) : run_(run) { run_.lockAllLogFiles(); }
 
-  // Non-copyable
   RunLogFilesLock(const RunLogFilesLock&) = delete;
   RunLogFilesLock& operator=(const RunLogFilesLock&) = delete;
 
-  // Movable
-  RunLogFilesLock(RunLogFilesLock&& other) noexcept : run_(other.run_) {
-    other.run_ = nullptr;
-  }
-
-  ~RunLogFilesLock() {
-    if (run_) {
-      run_->unlockAllLogFiles();
-    }
-  }
+  ~RunLogFilesLock() { run_.unlockAllLogFiles(); }
 
  private:
-  Run* run_;
+  Run& run_;
 };
 
 }  // namespace dlf

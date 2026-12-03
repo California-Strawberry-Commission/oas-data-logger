@@ -12,17 +12,29 @@ DLFLogger::DLFLogger(fs::FS& fs, const char* fsDir) : fs_(fs) {
   if (loggerEventGroup_ == nullptr) {
     DLFLIB_LOG_ERROR("[DLFLogger] Failed to create loggerEventGroup_");
   }
+  runsMutex_ = xSemaphoreCreateMutex();
+  if (runsMutex_ == nullptr) {
+    DLFLIB_LOG_ERROR("[DLFLogger] Failed to create runsMutex_");
+  }
   // Wire the registry into `this` so getComponent works from DLFLogger
   this->setRegistry(this);
 }
 
 DLFLogger::~DLFLogger() {
   // Stop all active runs
-  for (auto& run : runs_) {
-    if (run) {
-      run->close();
-      run.reset();
+  {
+    dlf::util::MutexLock lock{runsMutex_};
+    for (auto& run : runs_) {
+      if (run) {
+        run->close();
+        run.reset();
+      }
     }
+  }
+
+  if (runsMutex_) {
+    vSemaphoreDelete(runsMutex_);
+    runsMutex_ = nullptr;
   }
 
   // Delete FreeRTOS event group
@@ -51,6 +63,7 @@ bool DLFLogger::begin() {
 
 run_handle_t DLFLogger::startRun(const Encodable& meta,
                                  std::chrono::microseconds tickRate) {
+  dlf::util::MutexLock lock{runsMutex_};
   run_handle_t h = getAvailableHandle();
 
   // A handle of 0 indicates that no more runs can be started (max active runs
@@ -71,13 +84,19 @@ run_handle_t DLFLogger::startRun(const Encodable& meta,
 }
 
 void DLFLogger::stopRun(run_handle_t h) {
-  int idx = h - 1;
-  if (idx < 0 || idx >= MAX_ACTIVE_RUNS || !runs_[idx]) {
-    return;
+  {
+    // Held across close() so that an in-progress upload of this run (see
+    // forEachActiveRun) finishes before the run is closed and destroyed.
+    dlf::util::MutexLock lock{runsMutex_};
+    int idx = h - 1;
+    if (idx < 0 || idx >= MAX_ACTIVE_RUNS || !runs_[idx]) {
+      return;
+    }
+
+    runs_[idx]->close();
+    runs_[idx].reset();
   }
 
-  runs_[idx]->close();
-  runs_[idx].reset();
   if (loggerEventGroup_) {
     xEventGroupSetBits(loggerEventGroup_, RUN_COMPLETE);
   }
@@ -109,25 +128,14 @@ bool DLFLogger::isInitialSyncComplete() {
   return true;
 }
 
-std::vector<run_handle_t> DLFLogger::getActiveRuns() {
-  std::vector<run_handle_t> activeRuns;
-  activeRuns.reserve(MAX_ACTIVE_RUNS);
-  for (int i = 0; i < MAX_ACTIVE_RUNS; ++i) {
-    if (runs_[i]) {
-      run_handle_t handle = i + 1;
-      activeRuns.push_back(handle);
+bool DLFLogger::hasActiveRun() {
+  dlf::util::MutexLock lock{runsMutex_};
+  for (const auto& run : runs_) {
+    if (run) {
+      return true;
     }
   }
-  return activeRuns;
-}
-
-Run* DLFLogger::getRun(run_handle_t h) {
-  int idx = h - 1;
-  if (idx < 0 || idx >= MAX_ACTIVE_RUNS || !runs_[idx]) {
-    return nullptr;
-  }
-
-  return runs_[idx].get();
+  return false;
 }
 
 DLFLogger& DLFLogger::watchInternal(const Encodable& value, const char* id,

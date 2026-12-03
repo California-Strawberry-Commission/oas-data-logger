@@ -400,6 +400,9 @@ void LogFile::close() {
   vStreamBufferDelete(stream_);
   vSemaphoreDelete(syncSemaphore_);
   vSemaphoreDelete(fileMutex_);
+  stream_ = nullptr;
+  syncSemaphore_ = nullptr;
+  fileMutex_ = nullptr;
 
   // Finally, update and close file
   closeFile();
