@@ -13,6 +13,7 @@ import {
   loadEnvFile,
   requireEnv,
 } from "./lib/firmware";
+import { EXC_CAUSES } from "./lib/device-health";
 
 //#region CLI Args
 
@@ -73,40 +74,6 @@ if (!Number.isInteger(crashId) || crashId <= 0) {
 }
 
 //#endregion
-
-// Xtensa EXCCAUSE values
-const EXC_CAUSES: Record<number, string> = {
-  0: "IllegalInstruction",
-  1: "Syscall",
-  2: "InstructionFetchError",
-  3: "LoadStoreError",
-  4: "Level1Interrupt",
-  5: "Alloca",
-  6: "IntegerDivideByZero",
-  8: "Privileged",
-  9: "LoadStoreAlignment",
-  12: "InstrPIFDataError",
-  13: "LoadStorePIFDataError",
-  14: "InstrPIFAddrError",
-  15: "LoadStorePIFAddrError",
-  16: "InstTLBMiss",
-  17: "InstTLBMultiHit",
-  18: "InstFetchPrivilege",
-  20: "InstFetchProhibited",
-  24: "LoadStoreTLBMiss",
-  25: "LoadStoreTLBMultiHit",
-  26: "LoadStorePrivilege",
-  28: "LoadProhibited",
-  29: "StoreProhibited",
-  32: "Coprocessor0Disabled",
-  33: "Coprocessor1Disabled",
-  34: "Coprocessor2Disabled",
-  35: "Coprocessor3Disabled",
-  36: "Coprocessor4Disabled",
-  37: "Coprocessor5Disabled",
-  38: "Coprocessor6Disabled",
-  39: "Coprocessor7Disabled",
-};
 
 // PlatformIO toolchain per device type
 const TOOLCHAIN: Record<string, string> = {
