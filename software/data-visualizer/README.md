@@ -284,3 +284,38 @@ Notes:
 
 - Only the env's DB is changed. The .bin/.elf stay in S3 and the GitHub release is left as is, so an unpublished release can be republished at any time.
 - Devices are offered the published release with the highest build number on the channels they receive (see [OTA channels](#ota-channels)). Unpublishing the latest release makes the previous published release the latest again, but devices that already installed the unpublished build won't downgrade. To roll those devices back, release a new build with the fix (or the old code).
+
+## Debugging devices
+
+Devices periodically send heartbeats with health data to the backend, which gets saved to the DB. Health data includes crashes (with associated stack traces), file write issues, WiFi disconnect events, and error logs. The device queues the health data until successfully sent out via a heartbeat.
+
+### Showing a device's issues
+
+To see what went wrong on a device over a time range, run `show-device-issues`. It covers four kinds of records:
+
+- DeviceCrashes
+- DeviceFileWriteIssues
+- DeviceWifiDisconnectEvents
+- DeviceLogLines
+
+```
+npm run show-device-issues -- --env <local|preview|prod> --device <device ID> [--since <time>] [--until <time>] [--limit <int>]
+```
+
+For example, to show issues from the past week:
+
+```
+npm run show-device-issues -- --env prod --device <device ID> --since 7d
+```
+
+### Showing a crash's stack trace
+
+```
+npm run show-device-crash -- --env <local|preview|prod> --id <crash ID> [--elf <path>] [--addr2line <path>]
+```
+
+Notes:
+
+- Symbolizing needs PlatformIO's xtensa toolchain (`~/.platformio/packages/toolchain-xtensa-esp32` for V0, `toolchain-xtensa-esp32s3` for V1). It is installed when you build the firmware for that device type. To use another `addr2line`, pass `--addr2line <path>`.
+- If the build is unknown or has no FirmwareRelease, such as a local build that was never released, pass the matching `.elf` with `--elf <path>`.
+- Without an `.elf` or `addr2line`, the stack trace is printed as raw addresses.
