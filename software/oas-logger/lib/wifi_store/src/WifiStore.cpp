@@ -24,11 +24,10 @@ void slotKey(char* out, size_t outLen, const char* prefix, unsigned index) {
 static_assert(MAX_APS == 5, "Portal ids and labels are enumerated for 5 slots");
 const char* const SSID_IDS[MAX_APS - 1]{"ssid2", "ssid3", "ssid4", "ssid5"};
 const char* const PASS_IDS[MAX_APS - 1]{"pass2", "pass3", "pass4", "pass5"};
-const char* const SSID_LABELS[MAX_APS - 1]{"Network 2 SSID", "Network 3 SSID",
-                                           "Network 4 SSID", "Network 5 SSID"};
-const char* const PASS_LABELS[MAX_APS - 1]{
-    "Network 2 password", "Network 3 password", "Network 4 password",
-    "Network 5 password"};
+const char* const SSID_LABELS[MAX_APS - 1]{"SSID 2", "SSID 3", "SSID 4",
+                                           "SSID 5"};
+const char* const PASS_LABELS[MAX_APS - 1]{"Password 2", "Password 3",
+                                           "Password 4", "Password 5"};
 
 struct PortalFields {
   WiFiManagerParameter ssid[MAX_APS - 1];
@@ -88,7 +87,7 @@ bool WifiStore::load() {
   memset(creds_, 0, sizeof(creds_));
 
   Preferences preferences;
-  if (!preferences.begin(PREF_NAMESPACE, true)) return false;  // Read-only
+  if (!preferences.begin(PREF_NAMESPACE, false)) return false;  // Read-Write
 
   const size_t stored{preferences.getUInt(KEY_COUNT, 0)};
   for (unsigned i = 0; i < stored && i < MAX_APS; i++) {
