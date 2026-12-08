@@ -125,7 +125,7 @@ const int OTA_OFFLOAD_WAIT_SECS{60};
 // OTA and heartbeats.
 const uint32_t TLS_DEFERRAL_MAX_WAIT_SECS{5 * 60};
 const bool ENABLE_CHUNKED_UPLOAD{true};
-const int WIFI_RECONNECT_INTERVAL_SECS{60};  // <= 0 means disabled
+const bool ENABLE_WIFI_RECONNECT{true};
 const uint32_t WIFI_BACKOFF_SECS[]{60, 120, 300};
 const size_t WIFI_BACKOFF_STEPS{sizeof(WIFI_BACKOFF_SECS) /
                                 sizeof(WIFI_BACKOFF_SECS[0])};
@@ -820,7 +820,7 @@ void handleRunningState() {
   }
 
   // pollWiFiConnection() applies its own backoff between attempts.
-  if (WIFI_RECONNECT_INTERVAL_SECS > 0) {
+  if (ENABLE_WIFI_RECONNECT) {
     pollWiFiConnection();
   }
 }
@@ -1047,7 +1047,8 @@ void startLoggerRun() {
   // phase-locked - each WiFi reconnect attempt draws a power spike that can
   // brown out the SD card. In order to avoid that, stagger the WiFi reconnect
   // poll to half a cycle away.
-  lastWifiPollMillis = millis() - (WIFI_RECONNECT_INTERVAL_SECS * 1000) / 2;
+  lastWifiPollMillis =
+      millis() - WIFI_BACKOFF_SECS[wifiBackoffStep] * 1000 / 2;
 }
 
 void sleepCleanup() {
