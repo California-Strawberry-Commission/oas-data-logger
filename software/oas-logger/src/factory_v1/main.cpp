@@ -1,7 +1,9 @@
 #include <Arduino.h>
 #include <WiFiManager.h>
+#include <WiFiMulti.h>
 
 #include "DeviceAuth.h"
+#include "WifiStore.h"
 #include "certs/certs.h"
 #include "ota_updater/ota_updater.h"
 
@@ -110,6 +112,8 @@ const char* OTA_FIRMWARE_ENDPOINT{
     "https://oas-data-logger.vercel.app/api/ota/firmware/%s/builds/%d"};
 
 WiFiManager wifiManager;
+WiFiMulti wifiMulti;
+wifi_store::WifiStore wifiStore;
 
 static bool shouldResetWifi() {
   bool userButtonPressed{!digitalRead(PIN_USER_BUTTON)};
@@ -124,13 +128,38 @@ static void connectWifiWithPortal() {
   if (shouldResetWifi()) {
     Serial.println("[WiFi] Resetting WiFi settings");
     wifiManager.resetSettings();
+    wifiStore.clear();
+  }
+
+  WiFi.mode(WIFI_STA);
+  if (!wifiStore.load()) {
+    wifiStore.importLegacyCredential();
+  }
+
+  // Try the networks this device already knows before opening the portal.
+  for (size_t i = 0; i < wifiStore.count(); i++) {
+    const wifi_store::Cred* cred{wifiStore.at(i)};
+    if (cred == nullptr) break;
+    wifiMulti.addAP(cred->ssid, cred->password[0] ? cred->password : nullptr);
+  }
+  if (!wifiStore.empty() && wifiMulti.run(15000) == WL_CONNECTED) {
+    Serial.println("[WiFi] WiFi connected");
+    setLedColor(LED_YELLOW);
+    return;
   }
 
   // Automatically connect using saved credentials. If there are no existing
   // credentials or connection fails, start an access point. If configuration
   // fails for whatever reason, then restart the device. Note that this blocks
   // until configuration is complete.
-  if (!wifiManager.autoConnect()) {
+  wifi_store::attachPortalFields(wifiManager);
+  const bool connected{wifiManager.autoConnect()};
+
+  // Store before any restart, or everything the operator just typed is lost.
+  Serial.printf("[WiFi] Saved %u network(s) from config portal\n",
+                (unsigned)wifi_store::savePortalFields(wifiManager, wifiStore));
+
+  if (!connected) {
     Serial.println("[WiFi] WiFi failed to connect. Restarting device...");
     ESP.restart();
   } else {
