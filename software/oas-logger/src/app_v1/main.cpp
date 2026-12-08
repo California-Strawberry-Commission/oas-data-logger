@@ -1047,8 +1047,7 @@ void startLoggerRun() {
   // phase-locked - each WiFi reconnect attempt draws a power spike that can
   // brown out the SD card. In order to avoid that, stagger the WiFi reconnect
   // poll to half a cycle away.
-  lastWifiPollMillis =
-      millis() - WIFI_BACKOFF_SECS[wifiBackoffStep] * 1000 / 2;
+  lastWifiPollMillis = millis() - WIFI_BACKOFF_SECS[wifiBackoffStep] * 1000 / 2;
 }
 
 void sleepCleanup() {
