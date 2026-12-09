@@ -58,6 +58,9 @@ const bool ENABLE_WIFI_RECONNECT{true};
 const uint32_t WIFI_BACKOFF_SECS[]{60, 120, 300};
 const size_t WIFI_BACKOFF_STEPS{sizeof(WIFI_BACKOFF_SECS) /
                                 sizeof(WIFI_BACKOFF_SECS[0])};
+const uint32_t WIFI_BOOT_CONNECT_TIMEOUT_MS{15000};
+const uint32_t WIFI_RETRY_CONNECT_TIMEOUT_MS{8000};
+const uint32_t WIFI_RECONNECT_WAIT_MS{4000};
 const int HEARTBEAT_INTERVAL_SECS{300};  // <= 0 means disabled
 
 // Testing overrides
@@ -480,14 +483,14 @@ void pollWiFiConnection(bool force) {
   if (wifiBackoffStep == 0) {
     WiFi.reconnect();
     const unsigned long start{millis()};
-    while (millis() - start < 4000) {
+    while (millis() - start < WIFI_RECONNECT_WAIT_MS) {
       if (WiFi.status() == WL_CONNECTED) return;
       vTaskDelay(pdMS_TO_TICKS(100));
     }
   }
 
   EZLOG_INFO("[pollWiFiConnection] Scanning for known networks...");
-  if (wifiMulti.run(8000) == WL_CONNECTED) {
+  if (wifiMulti.run(WIFI_RETRY_CONNECT_TIMEOUT_MS) == WL_CONNECTED) {
     wifiBackoffStep = 0;
     return;
   }
@@ -525,7 +528,7 @@ void handleWaitWifiState() {
 
   if (WiFi.status() != WL_CONNECTED && !wifiStore.empty()) {
     EZLOG_INFO("Connecting to the strongest known network...");
-    wifiMulti.run(15000);
+    wifiMulti.run(WIFI_BOOT_CONNECT_TIMEOUT_MS);
   }
 
   if (WiFi.status() == WL_CONNECTED) {

@@ -111,6 +111,8 @@ const char* OTA_MANIFEST_ENDPOINT{
 const char* OTA_FIRMWARE_ENDPOINT{
     "https://oas-data-logger.vercel.app/api/ota/firmware/%s/builds/%d"};
 
+const uint32_t WIFI_BOOT_CONNECT_TIMEOUT_MS{15000};
+
 WiFiManager wifiManager;
 WiFiMulti wifiMulti;
 wifi_store::WifiStore wifiStore;
@@ -142,7 +144,8 @@ static void connectWifiWithPortal() {
     if (cred == nullptr) break;
     wifiMulti.addAP(cred->ssid, cred->password[0] ? cred->password : nullptr);
   }
-  if (!wifiStore.empty() && wifiMulti.run(15000) == WL_CONNECTED) {
+  if (!wifiStore.empty() &&
+      wifiMulti.run(WIFI_BOOT_CONNECT_TIMEOUT_MS) == WL_CONNECTED) {
     Serial.println("[WiFi] WiFi connected");
     setLedColor(LED_YELLOW);
     return;
