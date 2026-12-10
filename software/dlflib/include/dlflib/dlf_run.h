@@ -33,12 +33,6 @@ class Run {
     return static_cast<float>(millis() - startMillis_) / 1000.0f;
   }
 
-  /**
-   * Force a manual flush of log files (updates their headers). Only call from
-   * within DLFLogger::forEachActiveRun, so the run cannot be closed meanwhile.
-   */
-  void flushLogFiles();
-
  private:
   friend class RunLogFilesLock;
 

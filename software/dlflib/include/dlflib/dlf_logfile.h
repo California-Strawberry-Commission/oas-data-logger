@@ -83,11 +83,6 @@ class LogFile {
   void close();
 
   /**
-   * Force a manual flush on the logfile.
-   */
-  void flush();
-
-  /**
    * Lock the file mutex
    */
   void lock();

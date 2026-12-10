@@ -425,7 +425,7 @@ void LogFile::unlock() {
 void LogFile::writeHeader(dlf_stream_type_e streamType) {
   dlf_logfile_header_t h;
   h.stream_type = streamType;
-  h.tick_span = 0;  // updated on flush/close
+  h.tick_span = 0;  // set by closeFile()
   h.num_streams = handles_.size();
   xStreamBufferSend(stream_, &h, sizeof(h), portMAX_DELAY);
 
@@ -469,7 +469,10 @@ void LogFile::closeFile() {
     return;
   }
 
-  // Update header with # of ticks
+  // Update header with # of ticks. This is the only write before the end of
+  // the data and happens after the sampler and flusher tasks have exited, so
+  // nothing else is writing the file. Note that this means that while the run
+  // is active, tick_span stays 0.
   file_.seek(offsetof(dlf_logfile_header_t, tick_span));
   file_.write(reinterpret_cast<uint8_t*>(&lastTick_), sizeof(dlf_tick_t));
   file_.flush();
@@ -486,35 +489,6 @@ void LogFile::closeFile() {
   }
 
   DLFLIB_LOG_INFO("[LogFile][closeFile] Header update complete");
-}
-
-void LogFile::flush() {
-  if (state_ != LOGGING) {
-    return;
-  }
-
-  // Wait for the stream buffer to be mostly empty
-  // This isn't a perfect guarantee but prevents flushing a file
-  // that the flusher task is actively writing to in large chunks.
-  while (xStreamBufferBytesAvailable(stream_) > DLF_SD_BLOCK_WRITE_SIZE) {
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
-
-  // Lock the file mutex to prevent race conditions with the flusher task
-  if (xSemaphoreTake(fileMutex_, portMAX_DELAY) == pdTRUE) {
-    // Save current file position (where flusher task will write next)
-    size_t current_pos = file_.position();
-
-    // Update header with the last known number of ticks
-    file_.seek(offsetof(dlf_logfile_header_t, tick_span));
-    file_.write(reinterpret_cast<uint8_t*>(&lastTick_), sizeof(dlf_tick_t));
-    file_.flush();  // Ensure the header update is written to the SD card
-
-    // Restore the file pointer to where the flusher task left off
-    file_.seek(current_pos);
-
-    xSemaphoreGive(fileMutex_);
-  }
 }
 
 }  // namespace dlf

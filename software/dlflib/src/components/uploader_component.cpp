@@ -524,10 +524,6 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
           "active run %s",
           run.uuid());
 
-      // Manually flush the log files for the run in order to update the log
-      // file headers
-      run.flushLogFiles();
-
       // Block SD card writes to the run's log files while uploading them
       RunLogFilesLock lock(run);
 
