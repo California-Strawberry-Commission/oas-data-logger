@@ -110,8 +110,8 @@ void LogFile::taskFlusher(void* arg) {
   }
 
   DLFLIB_LOG_INFO(
-      "[LogFile][taskFlusher] No longer in LOGGING state. Current state: %x",
-      self->state_);
+      "[LogFile][taskFlusher] No longer in LOGGING state. Current state: %d",
+      (int)self->state_.load());
 
   // If no need to flush, exit immediately
   if (self->state_ != FLUSHING) {
@@ -336,7 +336,8 @@ LogFile::LogFile(
 void LogFile::logCreateError(const char* reason) {
   DLFLIB_LOG_ERROR(
       "[LogFile] %s for %s (state %d, free heap=%u, largest free block=%u)",
-      reason, filename_, (int)state_, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+      reason, filename_, (int)state_.load(), ESP.getFreeHeap(),
+      ESP.getMaxAllocHeap());
 }
 
 /**
