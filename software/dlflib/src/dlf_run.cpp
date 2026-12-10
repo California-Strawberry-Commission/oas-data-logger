@@ -92,18 +92,6 @@ void Run::close() {
   DLFLIB_LOG_INFO("[Run] Run closed cleanly");
 }
 
-void Run::lockAllLogFiles() {
-  for (auto& lf : logFiles_) {
-    lf->lock();
-  }
-}
-
-void Run::unlockAllLogFiles() {
-  for (auto& lf : logFiles_) {
-    lf->unlock();
-  }
-}
-
 void Run::createMetafile(const Encodable& meta) {
   dlf_meta_header_t h;
   time_t now = time(NULL);

@@ -60,57 +60,47 @@ void LogFile::taskFlusher(void* arg) {
           self->filename_, received);
 #endif
 
-      // Lock file mutex before writing
-      if (xSemaphoreTake(self->fileMutex_, portMAX_DELAY) == pdTRUE) {
-        if (self->writeChunk(buf, received, WRITE_TIMEOUT_MS)) {
-          bytesSinceLastSync += received;
+      if (self->writeChunk(buf, received, WRITE_TIMEOUT_MS)) {
+        bytesSinceLastSync += received;
+      }
+
+      // Force SD card sync after 60 seconds or 4KB written.
+      // flush() commits data to the SD card.
+      // Only on close() will directory entry be updated (e.g. 9MB to 10MB)
+      if ((bytesSinceLastSync >= SYNC_THRESHOLD_BYTES ||
+           (millis() - lastSyncTime) >= SYNC_INTERVAL_MS) &&
+          bytesSinceLastSync > 0) {
+        DLFLIB_LOG_INFO("[LogFile][taskFlusher] Forcing SD sync: %s",
+                        self->filename_);
+
+        // Keep the header's tick_span current, so a run that is never
+        // properly closed (for example, if cut off by power loss) still
+        // records roughly how long it ran.
+        self->writeTickSpan();
+
+        self->file_.flush();
+        self->file_.close();
+        if (self->reopen()) {
+          DLFLIB_LOG_INFO(
+              "[LogFile][taskFlusher] SD sync complete, file reopened: %s",
+              self->filename_);
+        } else {
+          // Note that writeChunk will attempt to reopen the file on its next
+          // write.
+          DLFLIB_LOG_ERROR(
+              "[LogFile][taskFlusher] Failed to reopen file during SD sync: "
+              "%s",
+              self->filename_);
         }
 
-        // Force SD card sync after 60 seconds or 4KB written.
-        // flush() commits data to the SD card.
-        // Only on close() will directory entry be updated (e.g. 9MB to 10MB)
-        if ((bytesSinceLastSync >= SYNC_THRESHOLD_BYTES ||
-             (millis() - lastSyncTime) >= SYNC_INTERVAL_MS) &&
-            bytesSinceLastSync > 0) {
-          DLFLIB_LOG_INFO("[LogFile][taskFlusher] Forcing SD sync: %s",
-                          self->filename_);
-
-          // Keep the header's tick_span current, so a run that is never
-          // properly closed (for example, if cut off by power loss) still
-          // records roughly how long it ran.
-          self->writeTickSpan();
-
-          self->file_.flush();
-          self->file_.close();
-          if (self->reopen()) {
-            DLFLIB_LOG_INFO(
-                "[LogFile][taskFlusher] SD sync complete, file reopened: %s",
-                self->filename_);
-          } else {
-            // Note that writeChunk will attempt to reopen the file on its next
-            // write.
-            DLFLIB_LOG_ERROR(
-                "[LogFile][taskFlusher] Failed to reopen file during SD sync: "
-                "%s",
-                self->filename_);
-          }
-
-          lastSyncTime = millis();
-          bytesSinceLastSync = 0;
-        }
+        lastSyncTime = millis();
+        bytesSinceLastSync = 0;
+      }
 
 #ifdef DEBUG
-        DLFLIB_LOG_DEBUG(
-            "[LogFile][taskFlusher] %s: Wrote %zu bytes, total: %zu",
-            self->filename_, received, self->fileEndPosition_);
+      DLFLIB_LOG_DEBUG("[LogFile][taskFlusher] %s: Wrote %zu bytes, total: %zu",
+                       self->filename_, received, self->fileEndPosition_);
 #endif
-
-        xSemaphoreGive(self->fileMutex_);
-      } else {
-        DLFLIB_LOG_ERROR(
-            "[LogFile][taskFlusher] Failed to acquire file mutex: %s",
-            self->filename_);
-      }
     }
   }
 
@@ -133,48 +123,41 @@ void LogFile::taskFlusher(void* arg) {
     size_t received = xStreamBufferReceive(self->stream_, buf, sizeof(buf), 0);
 
     if (received > 0) {
-      // Lock file mutex before writing
-      if (xSemaphoreTake(self->fileMutex_, portMAX_DELAY) == pdTRUE) {
-        // The file handle may be invalid if the file reopen attempt failed
-        // while exiting the LOGGING state, but writeChunk recovers it.
-        self->writeChunk(buf, received, 10000);
-        xSemaphoreGive(self->fileMutex_);
-      }
+      // The file handle may be invalid if the file reopen attempt failed
+      // while exiting the LOGGING state, but writeChunk recovers it.
+      self->writeChunk(buf, received, 10000);
     }
   }
 
   // CRITICAL: Final SD sync - close and reopen to force all remaining data to
   // SD card This must happen BEFORE we signal completion so closeFile doesn't
   // run yet
-  if (xSemaphoreTake(self->fileMutex_, portMAX_DELAY) == pdTRUE) {
-    DLFLIB_LOG_INFO("[LogFile][taskFlusher] Performing final SD sync...");
+  DLFLIB_LOG_INFO("[LogFile][taskFlusher] Performing final SD sync...");
 
-    self->file_.flush();
-    self->file_.close();
+  self->file_.flush();
+  self->file_.close();
 
-    self->file_ = self->fs_.open(self->filename_, "r+");
-    if (self->file_) {
-      // Seek to end so we know where data ends
-      self->file_.seek(0, SeekEnd);
-      size_t actualFileSize = self->file_.position();
-      DLFLIB_LOG_INFO(
-          "[LogFile][taskFlusher] Final SD sync complete for %s. Actual file "
-          "size: %zu bytes",
-          self->filename_, actualFileSize);
-      self->file_.close();
-    } else {
-      DLFLIB_LOG_ERROR(
-          "[LogFile][taskFlusher][FATAL] Failed to reopen file after final "
-          "flush: %s",
-          self->filename_);
-    }
-
+  self->file_ = self->fs_.open(self->filename_, "r+");
+  if (self->file_) {
+    // Seek to end so we know where data ends
+    self->file_.seek(0, SeekEnd);
+    size_t actualFileSize = self->file_.position();
     DLFLIB_LOG_INFO(
-        "[LogFile][taskFlusher] Final flush complete for %s. Total bytes "
-        "written: %zu",
-        self->filename_, self->fileEndPosition_);
-    xSemaphoreGive(self->fileMutex_);
+        "[LogFile][taskFlusher] Final SD sync complete for %s. Actual file "
+        "size: %zu bytes",
+        self->filename_, actualFileSize);
+    self->file_.close();
+  } else {
+    DLFLIB_LOG_ERROR(
+        "[LogFile][taskFlusher][FATAL] Failed to reopen file after final "
+        "flush: %s",
+        self->filename_);
   }
+
+  DLFLIB_LOG_INFO(
+      "[LogFile][taskFlusher] Final flush complete for %s. Total bytes "
+      "written: %zu",
+      self->filename_, self->fileEndPosition_);
 
   self->state_ = FLUSHED;
   xSemaphoreGive(self->syncSemaphore_);
@@ -306,13 +289,6 @@ LogFile::LogFile(
     return;
   }
 
-  fileMutex_ = xSemaphoreCreateMutex();
-  if (fileMutex_ == nullptr) {
-    state_ = SYNC_CREATE_ERROR;
-    logCreateError("Failed to create file mutex");
-    return;
-  }
-
   // Open logfile
   file_ = fs_.open(filename_, "w", true);
   if (!file_) {
@@ -405,26 +381,12 @@ void LogFile::close() {
   // Cleanup dynamic allocations
   vStreamBufferDelete(stream_);
   vSemaphoreDelete(syncSemaphore_);
-  vSemaphoreDelete(fileMutex_);
   stream_ = nullptr;
   syncSemaphore_ = nullptr;
-  fileMutex_ = nullptr;
 
   // Finally, update and close file
   closeFile();
   DLFLIB_LOG_INFO("[LogFile] Logfile closed cleanly");
-}
-
-void LogFile::lock() {
-  if (fileMutex_ != nullptr) {
-    xSemaphoreTake(fileMutex_, portMAX_DELAY);
-  }
-}
-
-void LogFile::unlock() {
-  if (fileMutex_ != nullptr) {
-    xSemaphoreGive(fileMutex_);
-  }
 }
 
 void LogFile::writeHeader(dlf_stream_type_e streamType) {

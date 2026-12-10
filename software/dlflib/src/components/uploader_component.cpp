@@ -99,12 +99,24 @@ bool UploaderComponent::uploadRun(fs::File runDir, const char* runUuid,
     return false;
   }
 
-  // List files to be uploaded
+  // Open the files to be uploaded once, and use the same handles for the
+  // Content-Length and the body. A read handle's size is fixed when it is
+  // opened, so the body matches the Content-Length even if a file of an active
+  // run grows during the upload.
+  constexpr size_t MAX_FILES = 8;
+  fs::File files[MAX_FILES];
+  size_t numFiles = 0;
   DLFLIB_LOG_INFO("[UploaderComponent][uploadRun] Files to upload:");
   runDir.rewindDirectory();
   while (fs::File file = runDir.openNextFile()) {
+    if (numFiles >= MAX_FILES) {
+      DLFLIB_LOG_WARNING(
+          "[UploaderComponent][uploadRun] More than %zu files, skipping %s",
+          MAX_FILES, file.name());
+      continue;
+    }
     DLFLIB_LOG_INFO("  - %s (%d bytes)", file.name(), file.size());
-    file.close();
+    files[numFiles++] = file;
   }
 
   char uploadUrl[256];
@@ -151,13 +163,10 @@ bool UploaderComponent::uploadRun(fs::File runDir, const char* runUuid,
   contentLength += snprintf(NULL, 0, fieldTemplate, "isActive", isActiveStr);
 
   // Files
-  runDir.rewindDirectory();
-
-  while (fs::File file = runDir.openNextFile()) {
-    contentLength += snprintf(NULL, 0, fileTemplate, file.name());
-    contentLength += file.size();
+  for (size_t i = 0; i < numFiles; ++i) {
+    contentLength += snprintf(NULL, 0, fileTemplate, files[i].name());
+    contentLength += files[i].size();
     contentLength += 2;  // for trailing "\r\n" after file data
-    file.close();
   }
 
   contentLength += strlen(endBoundary);
@@ -193,11 +202,11 @@ bool UploaderComponent::uploadRun(fs::File runDir, const char* runUuid,
   //////////////////
   // Send file parts
   //////////////////
-  runDir.rewindDirectory();
   uint8_t buf[128];
   const size_t chunkSize = sizeof(buf);
 
-  while (fs::File file = runDir.openNextFile()) {
+  for (size_t i = 0; i < numFiles; ++i) {
+    fs::File& file = files[i];
     // Send file boundary
     client->printf(fileTemplate, file.name());
 
@@ -463,7 +472,8 @@ void UploaderComponent::syncTask(void* arg) {
  * interval.
  *
  * 1. Locks mutexes (uploadMutex_, then TLS session lock)
- * 2. For each active run, lock the run's log files then upload the run's data
+ * 2. Copies each active run's UUID and elapsed time
+ * 3. Uploads each run's data without holding the run or log file locks
  */
 void UploaderComponent::partialRunUploadTask(void* arg) {
   UploaderComponent* uploaderComponent = static_cast<UploaderComponent*>(arg);
@@ -518,32 +528,48 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
       continue;
     }
 
-    logger->forEachActiveRun([uploaderComponent](Run& run) {
+    // Get UUID and elapsedSecs for each active run
+    char uuids[MAX_ACTIVE_RUNS][37];
+    float elapsedSecs[MAX_ACTIVE_RUNS];
+    size_t numActiveRuns = 0;
+    logger->forEachActiveRun([&](Run& run) {
+      if (numActiveRuns < MAX_ACTIVE_RUNS) {
+        snprintf(uuids[numActiveRuns], sizeof(uuids[numActiveRuns]), "%s",
+                 run.uuid());
+        elapsedSecs[numActiveRuns] = run.elapsedSecs();
+        numActiveRuns++;
+      }
+    });
+
+    // Note that no file locks are needed when uploading, since the only file
+    // writer (the flusher task) only appends to the files past the size a read
+    // handle captures when opened, while the upload will only read up to that
+    // size. If the run closes during the upload, its directory stays in place,
+    // since only syncTask deletes run directories and it waits for
+    // uploadMutex_.
+    for (size_t i = 0; i < numActiveRuns; ++i) {
       DLFLIB_LOG_INFO(
           "[UploaderComponent][partialRunUploadTask] Attempting upload for "
           "active run %s",
-          run.uuid());
-
-      // Block SD card writes to the run's log files while uploading them
-      RunLogFilesLock lock(run);
+          uuids[i]);
 
       char runDirPath[128];
       dlf::util::joinPath(runDirPath, sizeof(runDirPath),
-                          uploaderComponent->fsDir_, run.uuid());
+                          uploaderComponent->fsDir_, uuids[i]);
       fs::File runDir = uploaderComponent->fs_.open(runDirPath);
       if (!runDir || !runDir.isDirectory()) {
         DLFLIB_LOG_WARNING(
             "[UploaderComponent][partialRunUploadTask] Invalid run dir %s. "
             "Skipping.",
             runDirPath);
-        return;
+        continue;
       }
 
       bool uploadSuccess =
           uploaderComponent->options_.enableChunkedUpload
               ? uploaderComponent->uploadRunChunked(
                     runDir, runDir.name(), /*isActive=*/true,
-                    /*finalize=*/false, run.elapsedSecs())
+                    /*finalize=*/false, elapsedSecs[i])
               : uploaderComponent->uploadRun(runDir, runDir.name(),
                                              /*isActive=*/true);
       // Free the TLS session before releasing the lock
@@ -557,7 +583,7 @@ void UploaderComponent::partialRunUploadTask(void* arg) {
       }
 
       runDir.close();
-    });
+    }
   }
 }
 

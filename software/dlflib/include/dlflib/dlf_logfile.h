@@ -83,16 +83,6 @@ class LogFile {
   void close();
 
   /**
-   * Lock the file mutex
-   */
-  void lock();
-
-  /**
-   * Release the file mutex
-   */
-  void unlock();
-
-  /**
    * Current state. Negative values indicate that construction failed and
    * nothing will be logged to this file.
    */
@@ -116,7 +106,7 @@ class LogFile {
   /**
    * Writes a chunk at the end of the data written so far, retrying until the
    * write is verified or timeoutMs elapses. If it fails, all further writes are
-   * abandoned. Must be called from the flusher task with fileMutex_ held.
+   * abandoned. Must be called from the flusher task.
    * @return true if the chunk was written
    */
   bool writeChunk(const uint8_t* data, size_t len, uint32_t timeoutMs);
@@ -165,7 +155,6 @@ class LogFile {
   StreamBufferHandle_t stream_{nullptr};
   std::atomic<dlf_file_state_e> state_{UNINITIALIZED};
   SemaphoreHandle_t syncSemaphore_{nullptr};
-  SemaphoreHandle_t fileMutex_{nullptr};
   // Last tick sampled. Written by the sampler task and read by the flusher task
   // when it updates the header's tick_span.
   std::atomic<dlf_tick_t> lastTick_{0};
