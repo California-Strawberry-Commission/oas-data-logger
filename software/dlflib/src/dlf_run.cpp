@@ -63,7 +63,8 @@ void Run::close() {
   DLFLIB_LOG_INFO("[Run] Closing run...");
 
   if (status_ < 0) {
-    DLFLIB_LOG_ERROR("[Run] Cannot close run in error state: %d", (int)status_);
+    DLFLIB_LOG_ERROR("[Run] Cannot close run in error state: %d",
+                     (int)status_.load());
     return;
   }
 

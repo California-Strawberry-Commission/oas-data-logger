@@ -4,6 +4,7 @@
 #include <FS.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <vector>
@@ -57,7 +58,7 @@ class Run {
   fs::FS& fs_;
   char runDir_[128];
   char lockfilePath_[128];
-  volatile dlf_file_state_e status_{UNINITIALIZED};
+  std::atomic<dlf_file_state_e> status_{UNINITIALIZED};
   SemaphoreHandle_t syncSemaphore_;
   std::chrono::microseconds tickInterval_;
   const std::vector<std::unique_ptr<dlf::datastream::AbstractStream>>& streams_;
