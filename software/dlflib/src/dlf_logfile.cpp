@@ -75,6 +75,11 @@ void LogFile::taskFlusher(void* arg) {
           DLFLIB_LOG_INFO("[LogFile][taskFlusher] Forcing SD sync: %s",
                           self->filename_);
 
+          // Keep the header's tick_span current, so a run that is never
+          // properly closed (for example, if cut off by power loss) still
+          // records roughly how long it ran.
+          self->writeTickSpan();
+
           self->file_.flush();
           self->file_.close();
           if (self->reopen()) {
@@ -425,12 +430,29 @@ void LogFile::unlock() {
 void LogFile::writeHeader(dlf_stream_type_e streamType) {
   dlf_logfile_header_t h;
   h.stream_type = streamType;
-  h.tick_span = 0;  // set by closeFile()
+  h.tick_span = 0;  // updated by writeTickSpan() on each SD sync and on close
   h.num_streams = handles_.size();
   xStreamBufferSend(stream_, &h, sizeof(h), portMAX_DELAY);
 
   for (auto& handle : handles_) {
     handle->encodeHeaderInto(stream_);
+  }
+}
+
+void LogFile::writeTickSpan() {
+  constexpr size_t TICK_SPAN_OFFSET = offsetof(dlf_logfile_header_t, tick_span);
+
+  // Don't write tick span if the file does not contain the whole header yet
+  if (!file_ || fileEndPosition_ < TICK_SPAN_OFFSET + sizeof(dlf_tick_t)) {
+    return;
+  }
+
+  const dlf_tick_t tickSpan = lastTick_.load();
+  if (!file_.seek(TICK_SPAN_OFFSET) ||
+      file_.write(reinterpret_cast<const uint8_t*>(&tickSpan),
+                  sizeof(tickSpan)) != sizeof(tickSpan)) {
+    DLFLIB_LOG_WARNING("[LogFile][writeTickSpan] Failed to update header: %s",
+                       filename_);
   }
 }
 
@@ -469,12 +491,9 @@ void LogFile::closeFile() {
     return;
   }
 
-  // Update header with # of ticks. This is the only write before the end of
-  // the data and happens after the sampler and flusher tasks have exited, so
-  // nothing else is writing the file. Note that this means that while the run
-  // is active, tick_span stays 0.
-  file_.seek(offsetof(dlf_logfile_header_t, tick_span));
-  file_.write(reinterpret_cast<uint8_t*>(&lastTick_), sizeof(dlf_tick_t));
+  // Write the final tick_span. The sampler and flusher tasks have exited, so
+  // nothing else is writing the file.
+  writeTickSpan();
   file_.flush();
   file_.close();
 

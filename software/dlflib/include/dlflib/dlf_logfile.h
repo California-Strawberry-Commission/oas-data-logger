@@ -136,6 +136,11 @@ class LogFile {
                         uint32_t uptimeMs, uint32_t durationMs);
 
   /**
+   * Writes lastTick_ into the file_'s header's tick_span field.
+   */
+  void writeTickSpan();
+
+  /**
    * Updates and closes the underlying file. Does not flush internal
    * buffers
    */
@@ -161,7 +166,9 @@ class LogFile {
   std::atomic<dlf_file_state_e> state_{UNINITIALIZED};
   SemaphoreHandle_t syncSemaphore_{nullptr};
   SemaphoreHandle_t fileMutex_{nullptr};
-  dlf_tick_t lastTick_;
+  // Last tick sampled. Written by the sampler task and read by the flusher task
+  // when it updates the header's tick_span.
+  std::atomic<dlf_tick_t> lastTick_{0};
   // Tracks file end position to prevent truncation on close. This is also the
   // offset of the next write.
   size_t fileEndPosition_;
