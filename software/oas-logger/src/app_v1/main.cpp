@@ -4,6 +4,7 @@
 #include <SparkFun_u-blox_GNSS_v3.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <WiFiMulti.h>
 #include <dlflib/dlf_logger.h>
 #include <driver/sdmmc_host.h>
 #include <esp_log.h>
@@ -13,6 +14,7 @@
 #include "BackendEndpoints.h"
 #include "DeviceAuth.h"
 #include "EzLog.h"
+#include "WifiStore.h"
 #include "certs/certs.h"
 #include "device_health/device_health.h"
 #include "memory_monitor/memory_monitor.h"
@@ -123,8 +125,14 @@ const int OTA_OFFLOAD_WAIT_SECS{60};
 // OTA and heartbeats.
 const uint32_t TLS_DEFERRAL_MAX_WAIT_SECS{5 * 60};
 const bool ENABLE_CHUNKED_UPLOAD{true};
-const int WIFI_RECONNECT_INTERVAL_SECS{60};  // <= 0 means disabled
-const int HEARTBEAT_INTERVAL_SECS{300};      // <= 0 means disabled
+const bool ENABLE_WIFI_RECONNECT{true};
+const uint32_t WIFI_BACKOFF_SECS[]{60, 120, 300};
+const size_t WIFI_BACKOFF_STEPS{sizeof(WIFI_BACKOFF_SECS) /
+                                sizeof(WIFI_BACKOFF_SECS[0])};
+const uint32_t WIFI_BOOT_CONNECT_TIMEOUT_MS{15000};
+const uint32_t WIFI_RETRY_CONNECT_TIMEOUT_MS{8000};
+const uint32_t WIFI_RECONNECT_WAIT_MS{4000};
+const int HEARTBEAT_INTERVAL_SECS{300};  // <= 0 means disabled
 
 // Testing overrides
 const bool WAIT_FOR_VALID_TIME{true};
@@ -158,9 +166,6 @@ const gpio_num_t PIN_GPS_RX{GPIO_NUM_41};  // ESP RX <- GPS TX (swapped)
 // GPS Configuration
 const uint32_t GPS_UPDATE_RATE_MS{100};  // 10Hz update rate
 #define GPS_SERIAL Serial1               // GPS Serial port
-
-// WiFi Configuration
-static volatile bool wifiConnecting = false;
 
 // Security and Provisioning
 char deviceUid[13]{0};     // Populated at boot
@@ -197,6 +202,8 @@ enum class ErrorType {
 SFE_UBLOX_GNSS_SERIAL myGNSS;  // u-blox GNSS object
 ESP32Time rtc;
 WiFiManager wifiManager;
+WiFiMulti wifiMulti;
+wifi_store::WifiStore wifiStore;
 dlf::DLFLogger logger{SD_MMC};
 std::atomic<bool> loggerInitialized{false};
 TaskHandle_t xGPS_Handle{nullptr};
@@ -220,6 +227,7 @@ unsigned long lastLedToggleMillis{0};
 unsigned long lastGpsPrintMillis{0};
 bool ledToggleState = false;
 unsigned long lastWifiPollMillis{0};
+size_t wifiBackoffStep{0};
 
 // Created on first use and lives for the rest of the session
 ota::OtaBackgroundUpdater* otaBackgroundUpdater{nullptr};
@@ -266,6 +274,7 @@ void startLoggerRun();
 void gpsTask(void* args);
 void sleepMonitorTask(void* args);
 void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info);
+void pollWiFiConnection(bool force = false);
 
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
@@ -393,12 +402,16 @@ void loop() {
   vTaskDelay(pdMS_TO_TICKS(10));
 }
 
-// The actual reconnection is now handled by pollWiFiConnection()
+// Logged so a device that keeps dropping its connection can be diagnosed later.
+// Reconnection itself is handled by pollWiFiConnection().
 void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      // This flag release allows handleWaitWifiState to exit immediately
-      wifiConnecting = false;
+      EZLOG_INFO("[WiFi] Connected to %s (%d dBm)", WiFi.SSID().c_str(),
+                 WiFi.RSSI());
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      EZLOG_INFO("[WiFi] Disconnected");
       break;
     default:
       break;
@@ -551,26 +564,55 @@ void handleWaitSdState() {
   }
 }
 
-bool getSavedSSID(char* out, size_t len) {
-  wifi_config_t conf;
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
-    return false;
+void loadKnownNetworks() {
+  for (size_t i = 0; i < wifiStore.count(); i++) {
+    const wifi_store::Cred* cred{wifiStore.at(i)};
+    if (cred == nullptr) {
+      EZLOG_ERROR("Stored network %u missing; skipping the rest", (unsigned)i);
+      break;
+    }
+    wifiMulti.addAP(cred->ssid, cred->password[0] ? cred->password : nullptr);
+    EZLOG_INFO("Known network: %s", cred->ssid);
   }
-
-  strncpy(out, (const char*)conf.sta.ssid, len);
-  out[len - 1] = '\0';
-  return strlen(out) > 0;
 }
 
-// fires a reconnect if no WiFi connection
-void pollWiFiConnection() {
-  if (WiFi.status() != WL_CONNECTED) {
-    EZLOG_INFO(
-        "[pollWiFiConnection] WiFi not connected. Attempting to reconnect...");
-    WiFi.disconnect();
-    WiFi.reconnect();  // Avoids possible WiFi.begin() reinitialization,
-                       // resuses existing STA config in RAM
+// Connect/Reconnect to the strongest stored network in range. Pass force to
+// attempt immediately regardless of the current backoff.
+void pollWiFiConnection(bool force) {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiBackoffStep = 0;
+    return;
   }
+
+  const unsigned long now{millis()};
+  if (!force &&
+      now - lastWifiPollMillis < WIFI_BACKOFF_SECS[wifiBackoffStep] * 1000) {
+    return;
+  }
+  lastWifiPollMillis = now;
+
+  if (wifiBackoffStep == 0) {
+    WiFi.reconnect();
+    const unsigned long start{millis()};
+    while (millis() - start < WIFI_RECONNECT_WAIT_MS) {
+      if (WiFi.status() == WL_CONNECTED) {
+        return;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+  }
+
+  EZLOG_INFO("[pollWiFiConnection] Scanning for known networks...");
+  if (wifiMulti.run(WIFI_RETRY_CONNECT_TIMEOUT_MS) == WL_CONNECTED) {
+    wifiBackoffStep = 0;
+    return;
+  }
+
+  if (wifiBackoffStep + 1 < WIFI_BACKOFF_STEPS) {
+    wifiBackoffStep++;
+  }
+  EZLOG_INFO("[pollWiFiConnection] No known network in range; retrying in %us",
+             WIFI_BACKOFF_SECS[wifiBackoffStep]);
 }
 
 void handleWaitWifiState() {
@@ -583,27 +625,27 @@ void handleWaitWifiState() {
   WiFi.onEvent(onWiFiEvent);
   WiFi.setAutoReconnect(false);  // we'll handle reconnection ourselves
 
-  // Check if we have saved credentials
-  char ssid[33];
-  if (getSavedSSID(ssid, sizeof(ssid))) {
-    // If we have saved credentials, attempt to connect to it
-    EZLOG_INFO("Connecting to saved WiFi: %s", ssid);
-    WiFi.begin();
-    wifiConnecting = true;
-  } else {
-    // If we don't have saved credentials, start Config Portal
-    EZLOG_INFO("No saved WiFi credentials found. Starting WiFi Manager...");
-    wifiManager.autoConnect();
+  if (!wifiStore.load() && wifiStore.importLegacyCredential()) {
+    EZLOG_INFO("Connecting to saved WiFi: %s", wifiStore.at(0)->ssid);
   }
 
-  // Wait up to 15 seconds for connection
-  unsigned long startTime = millis();
-  while (wifiConnecting && (millis() - startTime < 15000)) {
-    vTaskDelay(pdMS_TO_TICKS(100));
+  if (wifiStore.empty()) {
+    EZLOG_INFO("No saved WiFi credentials found. Starting WiFi Manager...");
+    wifi_store::attachPortalFields(wifiManager);
+    wifiManager.autoConnect();
+    EZLOG_INFO("Saved %u network(s) from config portal",
+               (unsigned)wifi_store::savePortalFields(wifiManager, wifiStore));
+  }
+
+  loadKnownNetworks();
+
+  if (WiFi.status() != WL_CONNECTED && !wifiStore.empty()) {
+    EZLOG_INFO("Connecting to the strongest known network...");
+    wifiMulti.run(WIFI_BOOT_CONNECT_TIMEOUT_MS);
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    EZLOG_INFO("WiFi connected successfully");
+    EZLOG_INFO("WiFi connected successfully: %s", WiFi.SSID().c_str());
   } else {
     EZLOG_INFO("WiFi not connected; continuing without network.");
   }
@@ -787,18 +829,15 @@ void handleRunningState() {
     startLoggerRun();
   }
 
-  // Periodically attempt WiFi reconnect - only if WIFI_RECONNECT_INTERVAL_SECS
-  // > 0
-  if (WIFI_RECONNECT_INTERVAL_SECS > 0 &&
-      now - lastWifiPollMillis > WIFI_RECONNECT_INTERVAL_SECS * 1000) {
-    lastWifiPollMillis = now;
+  // pollWiFiConnection() applies its own backoff between attempts.
+  if (ENABLE_WIFI_RECONNECT) {
     pollWiFiConnection();
   }
 }
 
 void handleOffloadState() {
   // Check for internet connection before offloading.
-  pollWiFiConnection();
+  pollWiFiConnection(true);
   startBackgroundOta();
 
   vTaskDelay(
@@ -1018,7 +1057,7 @@ void startLoggerRun() {
   // phase-locked - each WiFi reconnect attempt draws a power spike that can
   // brown out the SD card. In order to avoid that, stagger the WiFi reconnect
   // poll to half a cycle away.
-  lastWifiPollMillis = millis() - (WIFI_RECONNECT_INTERVAL_SECS * 1000) / 2;
+  lastWifiPollMillis = millis() - WIFI_BACKOFF_SECS[wifiBackoffStep] * 1000 / 2;
 }
 
 void sleepCleanup() {
@@ -1051,6 +1090,7 @@ void sleepMonitorTask(void* args) {
           logger.waitForSyncCompletion();
           EZLOG_INFO("Resetting WiFiManager...");
           wifiManager.resetSettings();  // uses vTaskDelay internally
+          wifiStore.clear();
           EZLOG_INFO("Rebooting device...");
           device_health::restart(
               device_health::AppResetReason::WIFI_RESET_BUTTON);
