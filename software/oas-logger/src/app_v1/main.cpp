@@ -590,7 +590,9 @@ void pollWiFiConnection(bool force) {
     WiFi.reconnect();
     const unsigned long start{millis()};
     while (millis() - start < WIFI_RECONNECT_WAIT_MS) {
-      if (WiFi.status() == WL_CONNECTED) return;
+      if (WiFi.status() == WL_CONNECTED) {
+        return;
+      }
       vTaskDelay(pdMS_TO_TICKS(100));
     }
   }

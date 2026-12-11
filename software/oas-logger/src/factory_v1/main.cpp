@@ -141,7 +141,9 @@ static void connectWifiWithPortal() {
   // Try the networks this device already knows before opening the portal.
   for (size_t i = 0; i < wifiStore.count(); i++) {
     const wifi_store::Cred* cred{wifiStore.at(i)};
-    if (cred == nullptr) break;
+    if (cred == nullptr) {
+      break;
+    }
     wifiMulti.addAP(cred->ssid, cred->password[0] ? cred->password : nullptr);
   }
   if (!wifiStore.empty() &&
