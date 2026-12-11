@@ -85,8 +85,6 @@ run_handle_t DLFLogger::startRun(const Encodable& meta,
 
 void DLFLogger::stopRun(run_handle_t h) {
   {
-    // Held across close() so that an in-progress upload of this run (see
-    // forEachActiveRun) finishes before the run is closed and destroyed.
     dlf::util::MutexLock lock{runsMutex_};
     int idx = h - 1;
     if (idx < 0 || idx >= MAX_ACTIVE_RUNS || !runs_[idx]) {

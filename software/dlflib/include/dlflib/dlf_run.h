@@ -33,18 +33,7 @@ class Run {
     return static_cast<float>(millis() - startMillis_) / 1000.0f;
   }
 
-  /**
-   * Force a manual flush of log files (updates their headers). Only call from
-   * within DLFLogger::forEachActiveRun, so the run cannot be closed meanwhile.
-   */
-  void flushLogFiles();
-
  private:
-  friend class RunLogFilesLock;
-
-  void lockAllLogFiles();
-  void unlockAllLogFiles();
-
   static void taskSampler(void* arg);
 
   void createLockfile();
@@ -63,24 +52,6 @@ class Run {
   std::chrono::microseconds tickInterval_;
   const std::vector<std::unique_ptr<dlf::datastream::AbstractStream>>& streams_;
   std::vector<std::unique_ptr<LogFile>> logFiles_;
-};
-
-/**
- * RAII guard that holds all of a Run's LogFile mutexes, blocking SD writes
- * (e.g. while the run's files are uploaded). Only use within
- * DLFLogger::forEachActiveRun, so the run cannot be closed meanwhile.
- */
-class RunLogFilesLock {
- public:
-  explicit RunLogFilesLock(Run& run) : run_(run) { run_.lockAllLogFiles(); }
-
-  RunLogFilesLock(const RunLogFilesLock&) = delete;
-  RunLogFilesLock& operator=(const RunLogFilesLock&) = delete;
-
-  ~RunLogFilesLock() { run_.unlockAllLogFiles(); }
-
- private:
-  Run& run_;
 };
 
 }  // namespace dlf

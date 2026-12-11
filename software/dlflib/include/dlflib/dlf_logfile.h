@@ -83,21 +83,6 @@ class LogFile {
   void close();
 
   /**
-   * Force a manual flush on the logfile.
-   */
-  void flush();
-
-  /**
-   * Lock the file mutex
-   */
-  void lock();
-
-  /**
-   * Release the file mutex
-   */
-  void unlock();
-
-  /**
    * Current state. Negative values indicate that construction failed and
    * nothing will be logged to this file.
    */
@@ -121,7 +106,7 @@ class LogFile {
   /**
    * Writes a chunk at the end of the data written so far, retrying until the
    * write is verified or timeoutMs elapses. If it fails, all further writes are
-   * abandoned. Must be called from the flusher task with fileMutex_ held.
+   * abandoned. Must be called from the flusher task.
    * @return true if the chunk was written
    */
   bool writeChunk(const uint8_t* data, size_t len, uint32_t timeoutMs);
@@ -139,6 +124,11 @@ class LogFile {
    */
   void reportWriteIssue(FileWriteIssue::Type type, uint32_t attempts,
                         uint32_t uptimeMs, uint32_t durationMs);
+
+  /**
+   * Writes lastTick_ into the file_'s header's tick_span field.
+   */
+  void writeTickSpan();
 
   /**
    * Updates and closes the underlying file. Does not flush internal
@@ -165,8 +155,9 @@ class LogFile {
   StreamBufferHandle_t stream_{nullptr};
   std::atomic<dlf_file_state_e> state_{UNINITIALIZED};
   SemaphoreHandle_t syncSemaphore_{nullptr};
-  SemaphoreHandle_t fileMutex_{nullptr};
-  dlf_tick_t lastTick_;
+  // Last tick sampled. Written by the sampler task and read by the flusher task
+  // when it updates the header's tick_span.
+  std::atomic<dlf_tick_t> lastTick_{0};
   // Tracks file end position to prevent truncation on close. This is also the
   // offset of the next write.
   size_t fileEndPosition_;
