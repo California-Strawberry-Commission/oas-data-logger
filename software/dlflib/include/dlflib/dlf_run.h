@@ -34,7 +34,20 @@ class Run {
   }
 
  private:
-  static void taskSampler(void* arg);
+  static void samplerTask(void* arg);
+
+  /**
+   * Writes the data buffered by every LogFile to the SD card, until
+   * stopFlusher() is called. Then writes out all remaining data and exits.
+   */
+  static void flusherTask(void* arg);
+
+  /**
+   * Tells the flusher task to write out all remaining data and exit, and waits
+   * until it has. Call only after the sampler task has exited, so no more data
+   * is buffered after the final write.
+   */
+  void stopFlusher();
 
   void createLockfile();
 
@@ -48,7 +61,12 @@ class Run {
   char runDir_[128];
   char lockfilePath_[128];
   std::atomic<dlf_file_state_e> status_{UNINITIALIZED};
-  SemaphoreHandle_t syncSemaphore_;
+  // Given by the sampler task when it exits
+  SemaphoreHandle_t samplerDoneSemaphore_{nullptr};
+  // Given by the flusher task when it exits
+  SemaphoreHandle_t flusherDoneSemaphore_{nullptr};
+  TaskHandle_t flusherTask_{nullptr};
+  std::atomic<bool> stopFlusher_{false};
   std::chrono::microseconds tickInterval_;
   const std::vector<std::unique_ptr<dlf::datastream::AbstractStream>>& streams_;
   std::vector<std::unique_ptr<LogFile>> logFiles_;

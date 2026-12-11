@@ -23,9 +23,10 @@ Run::Run(fs::FS& fs, const char* fsDir,
   dlf::util::joinPath(runDir_, sizeof(runDir_), fsDir, uuid_);
   dlf::util::joinPath(lockfilePath_, sizeof(lockfilePath_), runDir_,
                       LOCKFILE_NAME);
-  syncSemaphore_ = xSemaphoreCreateCounting(1, 0);
-  if (syncSemaphore_ == nullptr) {
-    DLFLIB_LOG_ERROR("[Run] Failed to create syncSemaphore_");
+  samplerDoneSemaphore_ = xSemaphoreCreateCounting(1, 0);
+  flusherDoneSemaphore_ = xSemaphoreCreateCounting(1, 0);
+  if (samplerDoneSemaphore_ == nullptr || flusherDoneSemaphore_ == nullptr) {
+    DLFLIB_LOG_ERROR("[Run] Failed to create semaphores");
     status_ = SYNC_CREATE_ERROR;
     return;
   }
@@ -36,24 +37,39 @@ Run::Run(fs::FS& fs, const char* fsDir,
   fs_.mkdir(runDir_);
 
   // Create the lockfile first, as the presence of the lockfile indicates that
-  // the run is incomplete and should not be uploaded
+  // the run is incomplete and should not be uploaded. Then, create the meta.dlf
+  // file, then the polled and event `LogFile`s.
   createLockfile();
-
-  // Writes metafile for this log
   createMetafile(meta);
-
-  // Create logfile instances
   createLogfile(POLLED);
   createLogfile(EVENT);
 
-  DLFLIB_LOG_INFO("[Run] Logfiles inited");
+  DLFLIB_LOG_INFO("[Run] Logfiles created");
 
-  // Sampler task will terminate once status is no longer LOGGING, so make sure
-  // to set it before starting the sampler task
+  // The flusher task writes the data of all of the run's log files (buffered in
+  // stream buffers) to the SD card. It is started after logFiles_ is filled in,
+  // since it iterates over it.
+  // Note that the stack size is set to 8192 to handle deep SD card call stack
+  // (especially for file_.size() and file_.position() which trigger
+  // vfs/fatfs/sdmmc operations)
+  if (xTaskCreate(flusherTask, "flusher", 8192, this, 5, &flusherTask_) !=
+      pdPASS) {
+    DLFLIB_LOG_ERROR("[Run] Failed to create flusher task");
+    status_ = FLUSHER_CREATE_ERROR;
+    return;
+  }
+
+  // Write the file headers (which are written to stream buffers) now that
+  // the flusher task is draining the stream buffers.
+  for (auto& lf : logFiles_) {
+    lf->writeHeader();
+  }
+
+  // The sampler task will terminate once status_ is no longer LOGGING
   status_ = LOGGING;
-
-  if (xTaskCreate(taskSampler, "Sampler", 2560, this, 5, NULL) != pdPASS) {
-    DLFLIB_LOG_ERROR("[Run] Failed to create Sampler task");
+  if (xTaskCreate(samplerTask, "sampler", 2560, this, 5, NULL) != pdPASS) {
+    DLFLIB_LOG_ERROR("[Run] Failed to create sampler task");
+    stopFlusher();
     status_ = FLUSHER_CREATE_ERROR;
     return;
   }
@@ -71,8 +87,12 @@ void Run::close() {
   status_ = FLUSHING;
 
   // Wait for sampling task to cleanly exit.
-  xSemaphoreTake(syncSemaphore_, portMAX_DELAY);
-  vSemaphoreDelete(syncSemaphore_);
+  xSemaphoreTake(samplerDoneSemaphore_, portMAX_DELAY);
+  vSemaphoreDelete(samplerDoneSemaphore_);
+
+  // No more data will be buffered, so have the flusher write out the rest
+  stopFlusher();
+  vSemaphoreDelete(flusherDoneSemaphore_);
 
   for (auto& lf : logFiles_) {
     lf->close();
@@ -148,32 +168,69 @@ void Run::createLogfile(dlf_stream_type_e t) {
         "recorded for run %s",
         streamTypeStr ? streamTypeStr : "unknown", (int)logFile->state(),
         streamTypeStr ? streamTypeStr : "unknown", uuid_);
+    return;
   }
   logFiles_.push_back(std::move(logFile));
 }
 
-void Run::taskSampler(void* arg) {
+void Run::samplerTask(void* arg) {
   auto self = static_cast<Run*>(arg);
 
   const TickType_t interval =
       std::chrono::duration_cast<DLF_FREERTOS_DURATION>(self->tickInterval_)
           .count();
-  DLFLIB_LOG_INFO("[Run][taskSampler] Interval (RTOS ticks): %d", interval);
-
-  TickType_t prev_run = xTaskGetTickCount();
+  DLFLIB_LOG_INFO("[Run][samplerTask] Interval (RTOS ticks): %d", interval);
 
   // Run at constant tick interval
+  TickType_t lastWake = xTaskGetTickCount();
   for (dlf_tick_t tick = 0; self->status_ == LOGGING; tick++) {
+    bool blockReady = false;
     for (auto& lf : self->logFiles_) {
       lf->sample(tick);
+      blockReady = blockReady || lf->blockReady();
     }
-    xTaskDelayUntil(&prev_run, interval);
+    // Wake the flusher as soon as a whole SD block is buffered, rather than
+    // waiting for its periodic wakeup
+    if (blockReady) {
+      xTaskNotifyGive(self->flusherTask_);
+    }
+    xTaskDelayUntil(&lastWake, interval);
   }
 
-  DLFLIB_LOG_INFO("[Run][taskSampler] Sampler task exiting cleanly");
+  DLFLIB_LOG_INFO("[Run][samplerTask] Sampler task exiting cleanly");
 
-  xSemaphoreGive(self->syncSemaphore_);
+  xSemaphoreGive(self->samplerDoneSemaphore_);
   vTaskDelete(NULL);
+}
+
+void Run::flusherTask(void* arg) {
+  auto self = static_cast<Run*>(arg);
+
+  constexpr uint32_t FLUSH_INTERVAL_MS = 1000;
+
+  DLFLIB_LOG_INFO("[Run][flusherTask] Flusher task started");
+
+  while (!self->stopFlusher_) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(FLUSH_INTERVAL_MS));
+    for (auto& lf : self->logFiles_) {
+      lf->flushBuffered();
+    }
+  }
+
+  for (auto& lf : self->logFiles_) {
+    lf->flushBuffered(/*final=*/true);
+  }
+
+  DLFLIB_LOG_INFO("[Run][flusherTask] Flusher task exiting cleanly");
+
+  xSemaphoreGive(self->flusherDoneSemaphore_);
+  vTaskDelete(NULL);
+}
+
+void Run::stopFlusher() {
+  stopFlusher_ = true;
+  xTaskNotifyGive(flusherTask_);
+  xSemaphoreTake(flusherDoneSemaphore_, portMAX_DELAY);
 }
 
 void Run::createLockfile() {
