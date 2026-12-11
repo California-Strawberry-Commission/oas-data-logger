@@ -204,6 +204,7 @@ void attachPortalFields(WiFiManager& manager) {
 }
 
 size_t savePortalFields(WiFiManager& manager, WifiStore& store) {
+  store.clear();
   size_t adopted{0};
 
   // Picked from the portal's scan list and attempts to connect.
