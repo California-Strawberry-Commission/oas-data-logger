@@ -161,11 +161,11 @@ The user-facing class. Holds the stream registrations (`poll()`/`watch()` calls)
 
 ### `Run`
 
-Created by `startRun()`. Picks a UUID, creates the run directory and `LOCK` file, instantiates `LogFile`s, and drives the tick loop, a FreeRTOS task that fires at `tick_base_us` intervals and triggers sampling on each `LogFile`. On `stopRun()`, it flushes all log files, removes the `LOCK` file, and signals `RUN_COMPLETE`.
+Created by `startRun()`. Picks a UUID, creates the run directory and `LOCK` file, instantiates `LogFile`s, and runs two FreeRTOS tasks: the tick loop, which fires at `tick_base_us` intervals and triggers sampling on each `LogFile`, and a flusher task, which drains every `LogFile`'s buffer to the SD card. On `stopRun()`, it flushes all log files, removes the `LOCK` file, and signals `RUN_COMPLETE`.
 
 ### `LogFile`
 
-One instance per stream type (`POLLED` or `EVENT`). Writes the binary file header on open, then accepts samples from the tick loop into an internal buffer. A background flusher task drains the buffer to the SD card in block-aligned writes.
+One instance per stream type (`POLLED` or `EVENT`). Writes the binary file header when the run starts, then accepts samples from the tick loop into an internal buffer. The run's flusher task drains the buffer to the SD card in block-aligned writes.
 
 ### `StreamHandle`
 
