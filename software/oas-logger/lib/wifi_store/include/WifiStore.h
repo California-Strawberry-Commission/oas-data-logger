@@ -2,8 +2,6 @@
 
 #include <stddef.h>
 
-class WiFiManager;
-
 namespace wifi_store {
 
 constexpr size_t MAX_APS{5};
@@ -40,17 +38,5 @@ class WifiStore {
   Cred creds_[MAX_APS]{};
   size_t count_{0};
 };
-
-// Appends SSID/password fields for the remaining slots to the config portal,
-// so every network can be entered in one session.
-// Sets manager.setBreakAfterConfig(true), so the portal keeps what was entered
-// even when it cannot reach the network in the main form.
-void attachPortalFields(WiFiManager& manager);
-
-// Reads the portal's own form plus the fields added by attachPortalFields(),
-// into the store and persists it. Blank fields are skipped, and malformed ones
-// are rejected by WifiStore::add(). Returns how many networks were added or
-// updated
-size_t savePortalFields(WiFiManager& manager, WifiStore& store);
 
 }  // namespace wifi_store

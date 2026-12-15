@@ -1,12 +1,9 @@
 #include "WifiStore.h"
 
 #include <Preferences.h>
-#include <WiFiManager.h>
 #include <esp_wifi.h>
 #include <stdio.h>
 #include <string.h>
-
-#include "EzLog.h"
 
 namespace wifi_store {
 
@@ -21,50 +18,11 @@ void slotKey(char* out, size_t outLen, const char* prefix, unsigned index) {
   snprintf(out, outLen, "%s%u", prefix, index);
 }
 
-// Rendered as form fields in the config portal.
-static_assert(MAX_APS == 5, "Portal ids and labels are enumerated for 5 slots");
-const char* const SSID_IDS[MAX_APS - 1]{"ssid2", "ssid3", "ssid4", "ssid5"};
-const char* const PASS_IDS[MAX_APS - 1]{"pass2", "pass3", "pass4", "pass5"};
-const char* const SSID_LABELS[MAX_APS - 1]{"SSID 2", "SSID 3", "SSID 4",
-                                           "SSID 5"};
-const char* const PASS_LABELS[MAX_APS - 1]{"Password 2", "Password 3",
-                                           "Password 4", "Password 5"};
-
-struct PortalFields {
-  WiFiManagerParameter ssid[MAX_APS - 1];
-  WiFiManagerParameter pass[MAX_APS - 1];
-};
-
-// Constructed on first use to avoid the allocation overhead at boot.
-PortalFields& portalFields() {
-  static PortalFields fields{{{SSID_IDS[0], SSID_LABELS[0], "", SSID_LEN - 1},
-                              {SSID_IDS[1], SSID_LABELS[1], "", SSID_LEN - 1},
-                              {SSID_IDS[2], SSID_LABELS[2], "", SSID_LEN - 1},
-                              {SSID_IDS[3], SSID_LABELS[3], "", SSID_LEN - 1}},
-                             {{PASS_IDS[0], PASS_LABELS[0], "", PASS_LEN - 1},
-                              {PASS_IDS[1], PASS_LABELS[1], "", PASS_LEN - 1},
-                              {PASS_IDS[2], PASS_LABELS[2], "", PASS_LEN - 1},
-                              {PASS_IDS[3], PASS_LABELS[3], "", PASS_LEN - 1}}};
-  return fields;
-}
-
 void copyField(char* dest, size_t destLen, const char* src) {
   memset(dest, 0, destLen);
   if (src != nullptr) {
     strncpy(dest, src, destLen - 1);
   }
-}
-
-// Blank fields are skipped silently; anything else that fails is named
-bool addOrWarn(WifiStore& store, const char* ssid, const char* password) {
-  if (ssid == nullptr || ssid[0] == '\0') {
-    return false;
-  }
-  if (store.add(ssid, password)) {
-    return true;
-  }
-  EZLOG_WARN("Could not store network: %s", ssid);
-  return false;
 }
 
 }  // namespace
@@ -184,48 +142,6 @@ bool WifiStore::importLegacyCredential() {
   }
   save();
   return true;
-}
-
-void attachPortalFields(WiFiManager& manager) {
-  static bool attached{false};
-  if (attached) {
-    return;
-  }
-  attached = true;
-
-  // Persist credentials even if the network is out of reach.
-  manager.setBreakAfterConfig(true);
-
-  PortalFields& fields{portalFields()};
-  for (size_t i = 0; i < MAX_APS - 1; i++) {
-    manager.addParameter(&fields.ssid[i]);
-    manager.addParameter(&fields.pass[i]);
-  }
-}
-
-size_t savePortalFields(WiFiManager& manager, WifiStore& store) {
-  store.clear();
-  size_t adopted{0};
-
-  // Picked from the portal's scan list and attempts to connect.
-  // setBreakAfterConfig(true) means we store it even on a failed connection.
-  if (addOrWarn(store, manager.getWiFiSSID().c_str(),
-                manager.getWiFiPass().c_str())) {
-    adopted++;
-  }
-
-  PortalFields& fields{portalFields()};
-  for (size_t i = 0; i < MAX_APS - 1; i++) {
-    if (addOrWarn(store, fields.ssid[i].getValue(),
-                  fields.pass[i].getValue())) {
-      adopted++;
-    }
-  }
-
-  if (adopted > 0) {
-    store.save();
-  }
-  return adopted;
 }
 
 }  // namespace wifi_store
