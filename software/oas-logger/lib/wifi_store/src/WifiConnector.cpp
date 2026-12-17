@@ -189,7 +189,7 @@ void WifiConnector::poll(bool force) {
   if (backoffStep_ + 1 < BACKOFF_STEPS) {
     backoffStep_++;
   }
-  EZLOG_INFO("[WifiConnector] No known network in range; retrying in %us",
+  EZLOG_INFO("[WifiConnector] Could not connect; retrying in %us",
              BACKOFF_SECS[backoffStep_]);
 }
 
