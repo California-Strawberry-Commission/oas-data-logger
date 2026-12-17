@@ -8,7 +8,7 @@
 
 namespace wifi_store {
 
-constexpr uint32_t BACKOFF_SECS[]{60, 120, 300};
+constexpr uint32_t BACKOFF_SECS[]{0, 60, 120, 300};
 constexpr size_t BACKOFF_STEPS{sizeof(BACKOFF_SECS) / sizeof(BACKOFF_SECS[0])};
 
 constexpr uint32_t BOOT_CONNECT_TIMEOUT_MS{15000};

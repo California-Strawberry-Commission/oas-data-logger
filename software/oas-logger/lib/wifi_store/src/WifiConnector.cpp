@@ -18,6 +18,15 @@ const char* const SSID_LABELS[MAX_APS - 1]{"SSID 2", "SSID 3", "SSID 4",
 const char* const PASS_LABELS[MAX_APS - 1]{"Password 2", "Password 3",
                                            "Password 4", "Password 5"};
 
+const char* const SSID_ATTRS{"autocorrect='off' autocapitalize='none'"};
+const char* const PASS_ATTRS{
+    "type='password' autocorrect='off' autocapitalize='none'"};
+const char* const SHOW_ALL_PASSWORDS_SCRIPT{
+    "<script>function f(){"
+    "var t=document.getElementById('showpass').checked?'text':'password';"
+    "document.querySelectorAll(\"#p,input[name^='pass']\")"
+    ".forEach(function(x){x.type=t;});}</script>"};
+
 struct PortalFields {
   WiFiManagerParameter ssid[MAX_APS - 1];
   WiFiManagerParameter pass[MAX_APS - 1];
@@ -25,14 +34,15 @@ struct PortalFields {
 
 // Constructed on first use to avoid the allocation overhead at boot.
 PortalFields& portalFields() {
-  static PortalFields fields{{{SSID_IDS[0], SSID_LABELS[0], "", SSID_LEN - 1},
-                              {SSID_IDS[1], SSID_LABELS[1], "", SSID_LEN - 1},
-                              {SSID_IDS[2], SSID_LABELS[2], "", SSID_LEN - 1},
-                              {SSID_IDS[3], SSID_LABELS[3], "", SSID_LEN - 1}},
-                             {{PASS_IDS[0], PASS_LABELS[0], "", PASS_LEN - 1},
-                              {PASS_IDS[1], PASS_LABELS[1], "", PASS_LEN - 1},
-                              {PASS_IDS[2], PASS_LABELS[2], "", PASS_LEN - 1},
-                              {PASS_IDS[3], PASS_LABELS[3], "", PASS_LEN - 1}}};
+  static PortalFields fields{
+      {{SSID_IDS[0], SSID_LABELS[0], "", SSID_LEN - 1, SSID_ATTRS},
+       {SSID_IDS[1], SSID_LABELS[1], "", SSID_LEN - 1, SSID_ATTRS},
+       {SSID_IDS[2], SSID_LABELS[2], "", SSID_LEN - 1, SSID_ATTRS},
+       {SSID_IDS[3], SSID_LABELS[3], "", SSID_LEN - 1, SSID_ATTRS}},
+      {{PASS_IDS[0], PASS_LABELS[0], "", PASS_LEN - 1, PASS_ATTRS},
+       {PASS_IDS[1], PASS_LABELS[1], "", PASS_LEN - 1, PASS_ATTRS},
+       {PASS_IDS[2], PASS_LABELS[2], "", PASS_LEN - 1, PASS_ATTRS},
+       {PASS_IDS[3], PASS_LABELS[3], "", PASS_LEN - 1, PASS_ATTRS}}};
   return fields;
 }
 
@@ -59,6 +69,7 @@ void WifiConnector::attachPortalFields() {
 
   // Persist credentials even if the network is out of reach.
   manager_.setBreakAfterConfig(true);
+  manager_.setCustomHeadElement(SHOW_ALL_PASSWORDS_SCRIPT);
 
   PortalFields& fields{portalFields()};
   for (size_t i = 0; i < MAX_APS - 1; i++) {

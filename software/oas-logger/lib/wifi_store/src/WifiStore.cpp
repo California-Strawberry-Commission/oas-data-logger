@@ -58,7 +58,9 @@ bool WifiStore::load() {
   memset(creds_, 0, sizeof(creds_));
 
   Preferences preferences;
-  if (!preferences.begin(PREF_NAMESPACE, false)) return false;  // Read-Write
+  if (!preferences.begin(PREF_NAMESPACE, false)) {  // Read-Write
+    return false;
+  }
 
   const size_t stored{preferences.getUInt(KEY_COUNT, 0)};
   for (unsigned i = 0; i < stored && i < MAX_APS; i++) {
@@ -94,7 +96,8 @@ bool WifiStore::save() {
     }
 
     slotKey(key, sizeof(key), "pass", i);
-    if (preferences.putString(key, creds_[i].password) == 0) {
+    if (preferences.putString(key, creds_[i].password) !=
+        strlen(creds_[i].password)) {
       ok = false;
     }
   }
