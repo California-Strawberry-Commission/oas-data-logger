@@ -650,7 +650,7 @@ void handleRunningState() {
 
 void handleOffloadState() {
   // Check for internet connection before offloading.
-  wifiConnector.poll(true);
+  wifiConnector.poll(/*blocking=*/true);
   startBackgroundOta();
 
   vTaskDelay(
