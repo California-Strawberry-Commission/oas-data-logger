@@ -1,8 +1,8 @@
 #include <Arduino.h>
 #include <FastLED.h>
-#include <WiFiManager.h>
 
 #include "DeviceAuth.h"
+#include "WifiConnector.h"
 #include "certs/certs.h"
 #include "ota_updater/ota_updater.h"
 
@@ -30,7 +30,7 @@ const char* OTA_FIRMWARE_ENDPOINT{
     "https://oas-data-logger.vercel.app/api/ota/firmware/%s/builds/%d"};
 
 CRGB leds[NUM_LEDS];
-WiFiManager wifiManager;
+wifi_store::WifiConnector wifiConnector;
 
 static bool shouldResetWifi() {
   bool userButtonPressed{!digitalRead(PIN_USER_BUTTON)};
@@ -38,25 +38,17 @@ static bool shouldResetWifi() {
 }
 
 static void connectWifiWithPortal() {
-  wifiManager.setConnectTimeout(
-      20);  // seconds. Avoid long stalls on bad credentials
-  wifiManager.setCaptivePortalEnable(true);
-
   if (shouldResetWifi()) {
     Serial.println("[WiFi] Resetting WiFi settings");
-    wifiManager.resetSettings();
+    wifiConnector.clearCredentials();
   }
 
-  // Automatically connect using saved credentials. If there are no existing
-  // credentials or connection fails, start an access point. If configuration
-  // fails for whatever reason, then restart the device. Note that this blocks
-  // until configuration is complete.
-  if (!wifiManager.autoConnect()) {
-    Serial.println("[WiFi] WiFi failed to connect. Restarting device...");
-    ESP.restart();
-  } else {
+  if (wifiConnector.connect(/*portalOnFailure=*/true)) {
     Serial.println("[WiFi] WiFi connected");
     FastLED.showColor(CRGB::Yellow);
+  } else {
+    Serial.println("[WiFi] WiFi failed to connect. Restarting device...");
+    ESP.restart();
   }
 }
 

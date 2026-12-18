@@ -19,7 +19,6 @@
 #include <SD.h>
 #include <SPI.h>
 #include <TinyGPS++.h>
-#include <WiFiManager.h>
 #include <Wire.h>
 #include <dlflib/dlf_logger.h>
 
@@ -28,6 +27,7 @@
 #include "BackendEndpoints.h"
 #include "DeviceAuth.h"
 #include "EzLog.h"
+#include "WifiConnector.h"
 #include "certs/certs.h"
 #include "device_health/device_health.h"
 #include "memory_monitor/memory_monitor.h"
@@ -52,8 +52,8 @@ const int OTA_OFFLOAD_WAIT_SECS{60};
 // OTA and heartbeats.
 const uint32_t TLS_DEFERRAL_MAX_WAIT_SECS{5 * 60};
 const bool ENABLE_CHUNKED_UPLOAD{true};
-const int WIFI_RECONNECT_INTERVAL_SECS{60};  // <= 0 means disabled
-const int HEARTBEAT_INTERVAL_SECS{300};      // <= 0 means disabled
+const bool ENABLE_WIFI_RECONNECT{true};
+const int HEARTBEAT_INTERVAL_SECS{300};  // <= 0 means disabled
 
 // Testing overrides
 const bool WAIT_FOR_VALID_TIME{true};
@@ -90,9 +90,6 @@ const gpio_num_t PIN_GPS_WAKE{GPIO_NUM_32};
 const int NUM_LEDS{1};
 const uint8_t LED_BRIGHTNESS{10};
 
-// WiFi Configuration
-static volatile bool wifiConnecting = false;
-
 // Security and Provisioning
 char deviceUid[13]{0};     // Populated at boot
 char deviceSecret[65]{0};  // Populated from NVS at boot
@@ -127,7 +124,7 @@ enum class ErrorType {
 CRGB leds[NUM_LEDS];
 TinyGPSPlus gps;
 ESP32Time rtc;
-WiFiManager wifiManager;
+wifi_store::WifiConnector wifiConnector;
 dlf::DLFLogger logger{SD};
 std::atomic<bool> loggerInitialized{false};
 // Runtime state
@@ -135,11 +132,9 @@ TaskHandle_t gpsTaskHandle{NULL};
 dlf::run_handle_t runHandle{0};
 bool offloadMode{false};
 bool gpsEnabled{false};
-unsigned long lastWifiReconnectAttemptMillis{0};
 unsigned long lastLoggerStartRunMillis{0};
 unsigned long lastLedToggleMillis{0};
 unsigned long lastGpsPrintMillis{0};
-unsigned long lastWifiPollMillis{0};
 bool ledToggleState{false};
 // Created on first use and lives for the rest of the session
 ota::OtaBackgroundUpdater* otaBackgroundUpdater{nullptr};
@@ -447,63 +442,10 @@ void handleWaitSdState() {
   vTaskDelay(pdMS_TO_TICKS(100));
 }
 
-bool getSavedSSID(char* out, size_t len) {
-  wifi_config_t conf;
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
-    return false;
-  }
-
-  strncpy(out, (const char*)conf.sta.ssid, len);
-  out[len - 1] = '\0';
-  return strlen(out) > 0;
-}
-
-// Fires a reconnect if no WiFi connection
-void pollWiFiConnection() {
-  if (WiFi.status() != WL_CONNECTED) {
-    EZLOG_INFO(
-        "[pollWiFiConnection] WiFi not connected. Attempting to reconnect...");
-    WiFi.disconnect();
-    WiFi.reconnect();  // Avoids possible WiFi.begin() reinitialization,
-                       // resuses existing STA config in RAM
-  }
-}
-
 void handleWaitWifiState() {
-  EZLOG_INFO("Initializing WiFi...");
-
-  // Set WiFi mode and register event handler
-  WiFi.mode(WIFI_STA);
-  // Turn off modem sleep as it significantly throttles connection
-  WiFi.setSleep(false);
+  EZLOG_INFO("Initializing WiFi (STA)...");
   WiFi.onEvent(onWiFiEvent);
-  WiFi.setAutoReconnect(false);  // we'll handle reconnection ourselves
-
-  // Check if we have saved credentials
-  char ssid[33];
-  if (getSavedSSID(ssid, sizeof(ssid))) {
-    // If we have saved credentials, attempt to connect to it
-    EZLOG_INFO("Connecting to saved WiFi: %s", ssid);
-    WiFi.begin();
-    wifiConnecting = true;
-  } else {
-    // If we don't have saved credentials, start Config Portal
-    EZLOG_INFO("No saved WiFi credentials found. Starting WiFi Manager...");
-    wifiManager.autoConnect();
-  }
-
-  // Wait up to 15 seconds for connection
-  unsigned long startTime = millis();
-  while (wifiConnecting && (millis() - startTime < 15000)) {
-    vTaskDelay(pdMS_TO_TICKS(100));
-  }
-
-  bool wifiConnected = (WiFi.status() == WL_CONNECTED);
-  if (WiFi.status() == WL_CONNECTED) {
-    EZLOG_INFO("WiFi connected successfully");
-  } else {
-    EZLOG_INFO("WiFi not connected; continuing without network.");
-  }
+  wifiConnector.connect();
 
   if (offloadMode) {
     transitionToState(SystemState::OFFLOAD);
@@ -512,12 +454,16 @@ void handleWaitWifiState() {
   }
 }
 
-// The actual reconnection is now handled by pollWiFiConnection()
+// Logged so a device that keeps dropping its connection can be diagnosed from
+// logs. Reconnection itself is handled by WifiConnector::poll().
 void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      // This flag release allows handleWaitWifiState to exit immediately
-      wifiConnecting = false;
+      EZLOG_INFO("[WiFi] Connected to %s (%d dBm)", WiFi.SSID().c_str(),
+                 WiFi.RSSI());
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      EZLOG_INFO("[WiFi] Disconnected");
       break;
     default:
       break;
@@ -700,18 +646,15 @@ void handleRunningState() {
     startLoggerRun();
   }
 
-  // Periodically attempt WiFi reconnect - only if WIFI_RECONNECT_INTERVAL_SECS
-  // > 0
-  if (WIFI_RECONNECT_INTERVAL_SECS > 0 &&
-      now - lastWifiPollMillis > WIFI_RECONNECT_INTERVAL_SECS * 1000) {
-    lastWifiPollMillis = now;
-    pollWiFiConnection();
+  // WifiConnector::poll() applies its own backoff between attempts.
+  if (ENABLE_WIFI_RECONNECT) {
+    wifiConnector.poll();
   }
 }
 
 void handleOffloadState() {
   // Check for internet connection before offloading.
-  pollWiFiConnection();
+  wifiConnector.poll(/*blocking=*/true);
   startBackgroundOta();
 
   vTaskDelay(
@@ -809,7 +752,7 @@ void startLoggerRun() {
   // phase-locked - each WiFi reconnect attempt draws a power spike that can
   // brown out the SD card. In order to avoid that, stagger the WiFi reconnect
   // poll to half a cycle away.
-  lastWifiPollMillis = millis() - (WIFI_RECONNECT_INTERVAL_SECS * 1000) / 2;
+  wifiConnector.staggerNextAttempt();
 }
 
 void enableGps() {
@@ -947,7 +890,7 @@ void sleepMonitorTask(void* args) {
           vTaskDelay(pdMS_TO_TICKS(100));
           logger.waitForSyncCompletion();
           EZLOG_INFO("Resetting WiFiManager...");
-          wifiManager.resetSettings();  // uses vTaskDelay internally
+          wifiConnector.clearCredentials();
           EZLOG_INFO("Rebooting device...");
           device_health::restart(
               device_health::AppResetReason::WIFI_RESET_BUTTON);
