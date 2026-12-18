@@ -75,28 +75,57 @@ Run::Run(fs::FS& fs, const char* fsDir,
   }
 }
 
-void Run::close() {
-  DLFLIB_LOG_INFO("[Run] Closing run...");
+Run::~Run() {
+  // A run that is still logging has sampler and flusher tasks that reference
+  // this object, so stop them (and commit the data) first
+  if (status_ == LOGGING) {
+    close();
+  }
 
+  // A failed run records no samples so just delete it, as otherwise the next
+  // boot would prune its lockfile and upload it as an empty run.
+  if (status_ < 0) {
+    removeRunDir();
+  }
+
+  if (samplerDoneSemaphore_) {
+    vSemaphoreDelete(samplerDoneSemaphore_);
+    samplerDoneSemaphore_ = nullptr;
+  }
+  if (flusherDoneSemaphore_) {
+    vSemaphoreDelete(flusherDoneSemaphore_);
+    flusherDoneSemaphore_ = nullptr;
+  }
+}
+
+void Run::close() {
   if (status_ < 0) {
     DLFLIB_LOG_ERROR("[Run] Cannot close run in error state: %d",
                      (int)status_.load());
     return;
   }
 
+  if (status_ != LOGGING) {
+    // Already closed
+    return;
+  }
+
+  DLFLIB_LOG_INFO("[Run] Closing run...");
+
   status_ = FLUSHING;
 
   // Wait for sampling task to cleanly exit.
   xSemaphoreTake(samplerDoneSemaphore_, portMAX_DELAY);
-  vSemaphoreDelete(samplerDoneSemaphore_);
 
   // No more data will be buffered, so have the flusher write out the rest
   stopFlusher();
-  vSemaphoreDelete(flusherDoneSemaphore_);
 
   for (auto& lf : logFiles_) {
     lf->close();
   }
+
+  // The data is committed and both tasks have exited
+  status_ = CLOSED;
 
   // Remove the lockfile last, as the presence of the lockfile indicates that
   // the run is incomplete and should not be uploaded
@@ -110,6 +139,38 @@ void Run::close() {
   }
 
   DLFLIB_LOG_INFO("[Run] Run closed cleanly");
+}
+
+void Run::removeRunDir() {
+  // Close the log files and free their stream buffers
+  logFiles_.clear();
+
+  // The directory doesn't exist if the constructor failed before creating it
+  if (!fs_.exists(runDir_)) {
+    return;
+  }
+
+  fs::File dir = fs_.open(runDir_);
+  if (!dir || !dir.isDirectory()) {
+    DLFLIB_LOG_ERROR("[Run] Failed to open run dir for removal: %s", runDir_);
+    return;
+  }
+
+  char path[128];
+  while (fs::File file = dir.openNextFile()) {
+    dlf::util::joinPath(path, sizeof(path), runDir_, file.name());
+    file.close();
+    if (!fs_.remove(path)) {
+      DLFLIB_LOG_WARNING("[Run] Failed to remove %s", path);
+    }
+  }
+  dir.close();
+
+  if (fs_.rmdir(runDir_)) {
+    DLFLIB_LOG_INFO("[Run] Removed run dir: %s", runDir_);
+  } else {
+    DLFLIB_LOG_ERROR("[Run] Failed to remove run dir: %s", runDir_);
+  }
 }
 
 void Run::createMetafile(const Encodable& meta) {
