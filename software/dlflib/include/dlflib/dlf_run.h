@@ -21,9 +21,15 @@ class Run {
       const std::vector<std::unique_ptr<dlf::datastream::AbstractStream>>&
           streams,
       std::chrono::microseconds tickInterval, const Encodable& meta);
+  ~Run();
+
+  // The sampler and flusher tasks hold a pointer to this object
+  Run(const Run&) = delete;
+  Run& operator=(const Run&) = delete;
 
   /**
-   * End the run. Cleans up and closes out log files.
+   * End the run. Cleans up and closes out log files. Does nothing if the run
+   * is already closed.
    */
   void close();
 
@@ -54,6 +60,12 @@ class Run {
   void createMetafile(const Encodable& meta);
 
   void createLogfile(dlf_stream_type_e t);
+
+  /**
+   * Closes the log files, then deletes the run directory and the files in it,
+   * if it exists. Only call when no sampler or flusher task is running.
+   */
+  void removeRunDir();
 
   char uuid_[37];
   uint32_t startMillis_;
