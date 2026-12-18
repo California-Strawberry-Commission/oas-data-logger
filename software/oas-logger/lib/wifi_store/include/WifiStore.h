@@ -16,7 +16,6 @@ struct Cred {
 // WiFi credentials for the locations a device visits, persisted in NVS.
 class WifiStore {
  public:
-  size_t count() const { return count_; }
   bool empty() const { return count_ == 0; }
 
   const Cred* at(size_t index) const {
