@@ -125,6 +125,7 @@ const uint32_t TLS_DEFERRAL_MAX_WAIT_SECS{5 * 60};
 const bool ENABLE_CHUNKED_UPLOAD{true};
 const int WIFI_RECONNECT_INTERVAL_SECS{60};  // <= 0 means disabled
 const int HEARTBEAT_INTERVAL_SECS{300};      // <= 0 means disabled
+const uint32_t GPS_TASK_STOP_TIMEOUT_MS{3000};
 
 // Testing overrides
 const bool WAIT_FOR_VALID_TIME{true};
@@ -199,20 +200,20 @@ ESP32Time rtc;
 WiFiManager wifiManager;
 dlf::DLFLogger logger{SD_MMC};
 std::atomic<bool> loggerInitialized{false};
-TaskHandle_t xGPS_Handle{nullptr};
+TaskHandle_t gpsTaskHandle{nullptr};
 
 // State Machine Variables
-SystemState currentState = SystemState::INIT;
+SystemState currentState{SystemState::INIT};
 SemaphoreHandle_t stateMutex;
-ErrorType currentError = ErrorType::NONE;
-bool offloadMode = false;
-bool gpsEnabled = false;
+ErrorType currentError{ErrorType::NONE};
+bool offloadMode{false};
+bool gpsEnabled{false};
 dlf::run_handle_t runHandle{0};
 
 // GPS Time tracking (separate from position data)
-bool gpsTimeValid = false;
-time_t gpsEpoch = 0;
-uint8_t gpsFixType = 0;
+bool gpsTimeValid{false};
+time_t gpsEpoch{0};
+uint8_t gpsFixType{0};
 
 // Timing Variables
 unsigned long lastLoggerStartRunMillis{0};
@@ -233,6 +234,8 @@ struct GpsData {
 };
 GpsData gpsData{0.0, 0.0, 0.0, 0};
 SemaphoreHandle_t gpsDataMutex;
+std::atomic<bool> gpsTaskStopRequested{false};
+SemaphoreHandle_t gpsTaskDone;
 
 // Wifi RSSI data
 volatile int wifiRssi{0};  // no mutex needed since on ESP32, 32-bit aligned
@@ -293,7 +296,8 @@ void setup() {
 
   // Create mutex for GPS data protection
   gpsDataMutex = xSemaphoreCreateMutex();
-  if (gpsDataMutex == nullptr) {
+  gpsTaskDone = xSemaphoreCreateBinary();
+  if (gpsDataMutex == nullptr || gpsTaskDone == nullptr) {
     currentError = ErrorType::LOGGER_INIT_FAILED;
     transitionToState(SystemState::ERROR);
     return;
@@ -719,7 +723,9 @@ void handleWaitGpsState() {
 
   if (gpsEnabled) {
     // Start GPS task
-    xTaskCreate(gpsTask, "gps", 2560, NULL, 5, &xGPS_Handle);
+    gpsTaskStopRequested = false;
+    xSemaphoreTake(gpsTaskDone, 0);  // clear any stale signal
+    xTaskCreate(gpsTask, "gps", 2560, NULL, 5, &gpsTaskHandle);
     transitionToState(SystemState::WAIT_TIME);
   }
 }
@@ -900,9 +906,9 @@ void enableGps() {
 }
 
 void gpsTask(void* args) {
-  EZLOG_INFO("[GPS Task] Started");
+  EZLOG_INFO("[gpsTask] Started");
 
-  while (true) {
+  while (!gpsTaskStopRequested) {
     // Request PVT data - returns true when new data is available
     if (myGNSS.getPVT()) {
       // Update all shared GPS globals under the mutex
@@ -953,6 +959,10 @@ void gpsTask(void* args) {
 
     vTaskDelay(pdMS_TO_TICKS(GPS_UPDATE_RATE_MS));
   }
+
+  EZLOG_INFO("[gpsTask] Stopped");
+  xSemaphoreGive(gpsTaskDone);
+  vTaskDelete(NULL);
 }
 
 void disableGps() {
@@ -962,11 +972,21 @@ void disableGps() {
 
   EZLOG_INFO("Disabling GPS...");
 
-  // Delete GPS task if it exists
-  if (xGPS_Handle != nullptr) {
-    EZLOG_INFO("[GPS] Deleting GPS task...");
-    vTaskDelete(xGPS_Handle);
-    xGPS_Handle = nullptr;
+  // Stop the GPS task if it exists. Note that we do not simply vTaskDelete it
+  // here since it could be holding gpsDataMutex, which would then never be
+  // released and would block the logger's sampler task forever.
+  if (gpsTaskHandle != nullptr) {
+    EZLOG_INFO("Stopping GPS task...");
+    gpsTaskStopRequested = true;
+    if (xSemaphoreTake(gpsTaskDone, pdMS_TO_TICKS(GPS_TASK_STOP_TIMEOUT_MS)) !=
+        pdTRUE) {
+      // The task is still running and may still be using the UART, so leave
+      // the GPS enabled rather than closing the UART under it
+      EZLOG_ERROR("GPS task did not stop within %u ms",
+                  (unsigned)GPS_TASK_STOP_TIMEOUT_MS);
+      return;
+    }
+    gpsTaskHandle = nullptr;
   }
 
   // Close UART
