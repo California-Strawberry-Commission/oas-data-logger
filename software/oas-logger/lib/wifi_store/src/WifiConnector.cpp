@@ -4,6 +4,7 @@
 #include <WiFi.h>
 
 #include "EzLog.h"
+#include "dlflib/util/util.h"
 
 namespace wifi_store {
 
@@ -46,6 +47,8 @@ PortalFields& portalFields() {
   return fields;
 }
 
+constexpr EventBits_t ATTEMPT_DONE_BIT{1 << 0};
+
 // Blank fields are skipped silently; anything else that fails is named
 bool addOrWarn(WifiStore& store, const char* ssid, const char* password) {
   if (ssid == nullptr || ssid[0] == '\0') {
@@ -59,6 +62,8 @@ bool addOrWarn(WifiStore& store, const char* ssid, const char* password) {
 }
 
 }  // namespace
+
+WifiConnector::WifiConnector() : mutex_{xSemaphoreCreateMutex()} {}
 
 void WifiConnector::attachPortalFields() {
   static bool attached{false};
@@ -115,6 +120,8 @@ void WifiConnector::loadKnownNetworks() {
 }
 
 bool WifiConnector::connect(bool portalOnFailure) {
+  dlf::util::MutexLock lock{mutex_};
+
   WiFi.mode(WIFI_STA);
   // Turn off modem sleep as it significantly throttles connection
   WiFi.setSleep(false);
@@ -149,6 +156,10 @@ bool WifiConnector::connect(bool portalOnFailure) {
     }
   }
 
+  if (!startPollTask()) {
+    EZLOG_ERROR("Could not start WiFi poll task; reconnection is disabled");
+  }
+
   if (isConnected()) {
     EZLOG_INFO("WiFi connected successfully: %s", WiFi.SSID().c_str());
   } else {
@@ -157,17 +168,41 @@ bool WifiConnector::connect(bool portalOnFailure) {
   return isConnected();
 }
 
-void WifiConnector::poll(bool force) {
-  if (isConnected()) {
-    backoffStep_ = 0;
-    return;
+bool WifiConnector::startPollTask() {
+  if (pollTask_ != nullptr) {
+    return true;
   }
 
-  const unsigned long now{millis()};
-  if (!force && now - lastAttemptMs_ < currentIntervalMs()) {
-    return;
+  pollEventGroup_ = xEventGroupCreate();
+  if (pollEventGroup_ == nullptr) {
+    return false;
   }
-  lastAttemptMs_ = now;
+
+  if (xTaskCreate(pollTaskEntry, "wifi_poll", POLL_TASK_STACK_BYTES, this,
+                  POLL_TASK_PRIORITY, &pollTask_) != pdPASS) {
+    vEventGroupDelete(pollEventGroup_);
+    pollEventGroup_ = nullptr;
+    pollTask_ = nullptr;
+    return false;
+  }
+  return true;
+}
+
+void WifiConnector::pollTaskEntry(void* arg) {
+  WifiConnector* self{static_cast<WifiConnector*>(arg)};
+  while (true) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    self->runAttempt();
+    // Set the bit before clearing the flag. Reverse order lets poll()
+    // start a new attempt in between and clear the bit, which this attempt
+    // then sets again.
+    xEventGroupSetBits(self->pollEventGroup_, ATTEMPT_DONE_BIT);
+    self->attemptInFlight_ = false;
+  }
+}
+
+void WifiConnector::runAttempt() {
+  dlf::util::MutexLock lock{mutex_};
 
   if (backoffStep_ == 0) {
     WiFi.reconnect();
@@ -193,11 +228,45 @@ void WifiConnector::poll(bool force) {
              BACKOFF_SECS[backoffStep_]);
 }
 
+bool WifiConnector::poll(bool blocking, uint32_t timeoutMs) {
+  if (isConnected()) {
+    // An attempt still running owns backoffStep_; let it finish first.
+    if (!attemptInFlight_) {
+      backoffStep_ = 0;
+    }
+    return true;
+  }
+
+  if (pollTask_ == nullptr) {
+    return false;
+  }
+
+  if (!attemptInFlight_) {
+    const unsigned long now{millis()};
+    if (!blocking && now - lastAttemptMs_ < currentIntervalMs()) {
+      return false;
+    }
+    lastAttemptMs_ = now;
+
+    // Start attempt
+    xEventGroupClearBits(pollEventGroup_, ATTEMPT_DONE_BIT);
+    attemptInFlight_ = true;
+    xTaskNotifyGive(pollTask_);
+  }
+
+  if (blocking) {
+    xEventGroupWaitBits(pollEventGroup_, ATTEMPT_DONE_BIT, pdFALSE, pdTRUE,
+                        pdMS_TO_TICKS(timeoutMs));
+  }
+  return isConnected();
+}
+
 void WifiConnector::staggerNextAttempt() {
   lastAttemptMs_ = millis() - currentIntervalMs() / 2;
 }
 
 bool WifiConnector::clearCredentials() {
+  dlf::util::MutexLock lock{mutex_};
   manager_.resetSettings();  // uses vTaskDelay internally
   return store_.clear();
 }
