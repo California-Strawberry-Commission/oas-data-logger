@@ -155,14 +155,14 @@ void NetworkTask::run() {
     }
 
     const char* name{queue_.name(jobId)};
-    DLFLIB_LOG_DEBUG("[NetworkTask] Running %s", name);
+    DLFLIB_LOG_INFO("[NetworkTask] Running %s", name);
     const uint32_t startMs{millis()};
     const bool ok{fns_[jobId]()};
     const unsigned durationMs{static_cast<unsigned>(millis() - startMs)};
     const unsigned minStackFree{
         static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr))};
-    DLFLIB_LOG_DEBUG("[NetworkTask] %s %s in %u ms (min stack free: %u)", name,
-                     ok ? "succeeded" : "failed", durationMs, minStackFree);
+    DLFLIB_LOG_INFO("[NetworkTask] %s %s in %u ms (min stack free: %u)", name,
+                    ok ? "succeeded" : "failed", durationMs, minStackFree);
 
     {
       dlf::util::MutexLock lock{mutex_};
@@ -175,10 +175,13 @@ void NetworkTask::run() {
 void NetworkTask::onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      DLFLIB_LOG_INFO("[WiFi] Connected to %s (%d dBm)", WiFi.SSID().c_str(),
+                      WiFi.RSSI());
       wifiReady_ = true;
       notify();
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      DLFLIB_LOG_INFO("[WiFi] Disconnected");
       wifiReady_ = false;
       // Due jobs can no longer run, so waitUntilIdle() callers may return
       signalStateChanged();

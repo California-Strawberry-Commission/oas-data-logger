@@ -8,10 +8,6 @@ namespace dlf {
 
 DLFLogger::DLFLogger(fs::FS& fs, const char* fsDir) : fs_(fs) {
   snprintf(fsDir_, sizeof(fsDir_), "%s", fsDir ? fsDir : "");
-  loggerEventGroup_ = xEventGroupCreate();
-  if (loggerEventGroup_ == nullptr) {
-    DLFLIB_LOG_ERROR("[DLFLogger] Failed to create loggerEventGroup_");
-  }
   runsMutex_ = xSemaphoreCreateMutex();
   if (runsMutex_ == nullptr) {
     DLFLIB_LOG_ERROR("[DLFLogger] Failed to create runsMutex_");
@@ -35,12 +31,6 @@ DLFLogger::~DLFLogger() {
   if (runsMutex_) {
     vSemaphoreDelete(runsMutex_);
     runsMutex_ = nullptr;
-  }
-
-  // Delete FreeRTOS event group
-  if (loggerEventGroup_) {
-    vEventGroupDelete(loggerEventGroup_);
-    loggerEventGroup_ = nullptr;
   }
 }
 
@@ -95,8 +85,9 @@ void DLFLogger::stopRun(run_handle_t h) {
     runs_[idx].reset();
   }
 
-  if (loggerEventGroup_) {
-    xEventGroupSetBits(loggerEventGroup_, RUN_COMPLETE);
+  // Have the uploader upload the completed run
+  if (auto* uploader = getComponent<dlf::components::UploaderComponent>()) {
+    uploader->onRunComplete();
   }
 }
 
@@ -110,20 +101,6 @@ DLFLogger& DLFLogger::syncTo(
   }
 
   return *this;
-}
-
-void DLFLogger::waitForSyncCompletion() {
-  if (hasComponent<dlf::components::UploaderComponent>()) {
-    getComponent<dlf::components::UploaderComponent>()->waitForSyncCompletion();
-  }
-}
-
-bool DLFLogger::isInitialSyncComplete() {
-  if (hasComponent<dlf::components::UploaderComponent>()) {
-    return getComponent<dlf::components::UploaderComponent>()
-        ->isInitialSyncComplete();
-  }
-  return true;
 }
 
 bool DLFLogger::hasActiveRun() {

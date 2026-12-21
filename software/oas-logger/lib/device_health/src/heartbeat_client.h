@@ -12,8 +12,8 @@
 namespace device_health {
 
 /**
- * Sends heartbeats from a background FreeRTOS task when the task starts,
- * whenever Wi-Fi connects, and every intervalMs while connected.
+ * Sends heartbeats as a dlf::net::NetworkTask job, when begun, whenever Wi-Fi
+ * connects, and every intervalMs while connected.
  *
  * Also records Wi-Fi disconnects, file write issues and recent ERROR log
  * lines (in RTC memory, so they survive software resets and panics). Reported
@@ -23,33 +23,31 @@ namespace device_health {
 class HeartbeatClient {
  public:
   explicit HeartbeatClient(const Config& cfg);
-  ~HeartbeatClient();
+  // Must outlive the network task, which calls into it
+  ~HeartbeatClient() = default;
 
   HeartbeatClient(const HeartbeatClient&) = delete;
   HeartbeatClient& operator=(const HeartbeatClient&) = delete;
 
   /**
-   * Start the background task and start handling Wi-Fi events, dlflib file
+   * Register the heartbeat job and start handling Wi-Fi events, dlflib file
    * write issues and ezlog ERROR lines. Call once.
    *
-   * @return Whether the task was started.
+   * @return Whether the job was registered.
    */
   bool begin();
 
   /**
-   * Send a heartbeat on the calling task, if Wi-Fi is connected. Waits for any
-   * heartbeat in progress on the background task to finish first.
-   *
-   * @return Whether the heartbeat was acknowledged by the server.
+   * Queue a heartbeat to be sent as soon as possible (once Wi-Fi is connected
+   * and any higher-priority network jobs are done). Does not block. To wait
+   * for it, use dlf::net::NetworkTask::waitUntilIdle().
    */
-  bool sendNow();
+  void requestNow();
 
  private:
   Config config_;
   dlf::auth::RequestSigner signer_;
-  TaskHandle_t taskHandle_{nullptr};
-  // Ensures only one heartbeat is sent at a time
-  SemaphoreHandle_t sendMutex_;
+  int jobId_{-1};
   WifiDisconnectLog disconnectLog_;
   // Guards disconnectLog_, which is written from the WiFi event task
   portMUX_TYPE disconnectLogMux_ = portMUX_INITIALIZER_UNLOCKED;
@@ -60,7 +58,7 @@ class HeartbeatClient {
   // Guards logLineLog_, which is written from any task that logs
   portMUX_TYPE logLineLogMux_ = portMUX_INITIALIZER_UNLOCKED;
   // Log lines peeked for the heartbeat being sent, since it may be too large
-  // for the heartbeat task's stack
+  // for the network task's stack
   LogLineEvent logLinesToSend_[LogLineLog::CAPACITY];
   volatile bool wifiConnected_{false};
 
@@ -70,10 +68,8 @@ class HeartbeatClient {
   // Called from ezlog on any task that logs, so must not block or log
   void recordLogLine(ezlog::Level level, const char* file, uint16_t line,
                      const char* msg);
-  static void taskEntry(void* arg);
-  void run();
-  // Caller must hold sendMutex_
-  bool send();
+  // Sends a heartbeat. Runs on the network task.
+  bool jobFn();
 };
 
 }  // namespace device_health

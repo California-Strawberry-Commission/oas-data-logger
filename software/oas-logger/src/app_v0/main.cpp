@@ -21,6 +21,7 @@
 #include <TinyGPS++.h>
 #include <Wire.h>
 #include <dlflib/dlf_logger.h>
+#include <dlflib/net/network_task.h>
 
 #include <atomic>
 
@@ -41,19 +42,15 @@ const unsigned long SERIAL_BAUD_RATE{115200};
 const int LOGGER_RUN_INTERVAL_S{0};  // <= 0 means disabled
 const dlf::components::UploaderComponent::RetentionMode LOGGER_RETENTION_MODE{
     dlf::components::UploaderComponent::RetentionMode::DELETE};
-const int LOGGER_PARTIAL_RUN_UPLOAD_INTERVAL_SECS{60};  // <= 0 means disabled
+const int LOGGER_ACTIVE_RUNS_UPLOAD_INTERVAL_SECS{60};  // <= 0 means disabled
 const int WIFI_RECONFIG_BUTTON_HOLD_TIME_MS{3000};
 const bool ENABLE_OTA_UPDATE{true};
-// Max time to wait in offload mode for a background OTA download to finish
-// before sleeping
-const int OTA_OFFLOAD_WAIT_SECS{60};
-// OTA and heartbeats are deferred until the intial logger upload sync finishes,
-// as only one TLS session is active at a time. This is the max time to defer
-// OTA and heartbeats.
-const uint32_t TLS_DEFERRAL_MAX_WAIT_SECS{5 * 60};
-const bool ENABLE_CHUNKED_UPLOAD{true};
+const uint32_t OTA_INITIAL_DELAY_SECS{30};
 const bool ENABLE_WIFI_RECONNECT{true};
 const int HEARTBEAT_INTERVAL_SECS{300};  // <= 0 means disabled
+// Max time to wait for queued network jobs to finish before sleeping or
+// rebooting
+const uint32_t NETWORK_IDLE_WAIT_SECS{2 * 60};
 const uint32_t GPS_TASK_STOP_TIMEOUT_MS{3000};
 
 // Testing overrides
@@ -127,7 +124,6 @@ TinyGPSPlus gps;
 ESP32Time rtc;
 wifi_store::WifiConnector wifiConnector;
 dlf::DLFLogger logger{SD};
-std::atomic<bool> loggerInitialized{false};
 // Runtime state
 TaskHandle_t gpsTaskHandle{NULL};
 dlf::run_handle_t runHandle{0};
@@ -170,9 +166,7 @@ void handleWaitSdState();
 void handleWaitWifiState();
 void handleOtaUpdate();
 ota::OtaUpdater::Config buildOtaConfig();
-void startBackgroundOta();
-bool initialLoggerSyncDone();
-void waitForBackgroundOta(uint32_t timeoutMs);
+void startBackgroundOta(uint32_t initialDelayMs);
 device_health::Config buildHeartbeatConfig();
 void handleWaitGpsState();
 void handleWaitTimeState();
@@ -185,7 +179,6 @@ void enableGps();
 void disableGps();
 void initializeDLFLogger();
 void startLoggerRun();
-void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info);
 void gpsTask(void* args);
 void sleepMonitorTask(void* args);
 void sleepCleanup();
@@ -209,6 +202,9 @@ void setup() {
              FW_GIT_HASH);
 
   provisionDevice();
+
+  // NetworkTask runs all network jobs (uploads, heartbeats, OTA)
+  dlf::net::NetworkTask::instance().begin();
 
   if (HEARTBEAT_INTERVAL_SECS > 0) {
     device_health::begin(buildHeartbeatConfig());
@@ -448,29 +444,12 @@ void handleWaitSdState() {
 
 void handleWaitWifiState() {
   EZLOG_INFO("Initializing WiFi (STA)...");
-  WiFi.onEvent(onWiFiEvent);
   wifiConnector.connect();
 
   if (offloadMode) {
     transitionToState(SystemState::OFFLOAD);
   } else {
     transitionToState(SystemState::OTA_UPDATE);
-  }
-}
-
-// Logged so a device that keeps dropping its connection can be diagnosed from
-// logs. Reconnection itself is handled by WifiConnector::poll().
-void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
-  switch (event) {
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      EZLOG_INFO("[WiFi] Connected to %s (%d dBm)", WiFi.SSID().c_str(),
-                 WiFi.RSSI());
-      break;
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      EZLOG_INFO("[WiFi] Disconnected");
-      break;
-    default:
-      break;
   }
 }
 
@@ -482,7 +461,7 @@ void handleOtaUpdate() {
 
   // Download in the background whenever WiFi is available (and installs on the
   // next boot).
-  startBackgroundOta();
+  startBackgroundOta(OTA_INITIAL_DELAY_SECS * 1000);
 
   transitionToState(SystemState::WAIT_GPS);
 }
@@ -504,18 +483,13 @@ ota::OtaUpdater::Config buildOtaConfig() {
   return otaConfig;
 }
 
-bool initialLoggerSyncDone() {
-  return (loggerInitialized && logger.isInitialSyncComplete()) ||
-         millis() > TLS_DEFERRAL_MAX_WAIT_SECS * 1000;
-}
-
-void startBackgroundOta() {
+void startBackgroundOta(uint32_t initialDelayMs) {
   if (!ENABLE_OTA_UPDATE || otaBackgroundUpdater) {
     return;
   }
 
   ota::OtaBackgroundUpdater::Options options;
-  options.readyToStart = initialLoggerSyncDone;
+  options.initialDelayMs = initialDelayMs;
   options.onResult = [](const ota::OtaUpdater::UpdateResult& res) {
     if (res.ok && res.updateApplied) {
       EZLOG_INFO("[OTA] Build %d staged and will be installed on next boot.",
@@ -534,26 +508,6 @@ void startBackgroundOta() {
   }
 }
 
-// Gives an in-flight or pending background OTA download a chance to finish
-// (e.g. before going to sleep).
-void waitForBackgroundOta(uint32_t timeoutMs) {
-  if (!otaBackgroundUpdater) {
-    return;
-  }
-
-  const unsigned long start{millis()};
-  while (millis() - start < timeoutMs) {
-    const bool pendingFirstAttempt{WiFi.status() == WL_CONNECTED &&
-                                   !otaBackgroundUpdater->hasAttempted()};
-    if (otaBackgroundUpdater->isUpdateStaged() ||
-        (!otaBackgroundUpdater->attemptInProgress() && !pendingFirstAttempt)) {
-      return;
-    }
-    vTaskDelay(pdMS_TO_TICKS(500));
-  }
-  EZLOG_INFO("[OTA] Timed out waiting for background update");
-}
-
 device_health::Config buildHeartbeatConfig() {
   device_health::Config config{};
   snprintf(config.endpoint, sizeof(config.endpoint), "%s",
@@ -568,7 +522,6 @@ device_health::Config buildHeartbeatConfig() {
   // Reads currentState without taking stateMutex, since a stale value is
   // harmless here.
   config.state = [] { return static_cast<int>(currentState); };
-  config.readyToSend = initialLoggerSyncDone;
   config.intervalMs = HEARTBEAT_INTERVAL_SECS * 1000;
   return config;
 }
@@ -661,20 +614,21 @@ void handleRunningState() {
 void handleOffloadState() {
   // Check for internet connection before offloading.
   wifiConnector.poll(/*blocking=*/true);
-  startBackgroundOta();
 
+  startBackgroundOta(/*initialDelayMs=*/0);
+
+  // TODO: Check if this is still needed
   vTaskDelay(
       pdMS_TO_TICKS(15000));  // wait for 15 seconds to allow WiFi radio to
                               // diminish power draw. Required for prevention of
                               // brownout of SD card on USB power.
 
-  logger.waitForSyncCompletion();
-  waitForBackgroundOta(OTA_OFFLOAD_WAIT_SECS * 1000);
+  // Queue a final heartbeat, then wait for all pending network jobs to finish.
+  // Returns early if Wi-Fi is not connected.
+  device_health::requestHeartbeat();
+  dlf::net::NetworkTask::instance().waitUntilIdle(NETWORK_IDLE_WAIT_SECS *
+                                                  1000);
 
-  // Send final heartbeat
-  device_health::sendHeartbeat();
-
-  // After sync completion, either sleep or continue
   transitionToState(SystemState::SLEEP);
 }
 
@@ -736,11 +690,9 @@ void initializeDLFLogger() {
   options.retentionMode = LOGGER_RETENTION_MODE;
   options.secret = deviceSecret;
   options.caCert = vercel_root_ca_pem_start;
-  options.enableChunkedUpload = ENABLE_CHUNKED_UPLOAD;
-  options.partialRunUploadIntervalSecs =
-      LOGGER_PARTIAL_RUN_UPLOAD_INTERVAL_SECS;
+  options.activeRunsUploadIntervalSecs =
+      LOGGER_ACTIVE_RUNS_UPLOAD_INTERVAL_SECS;
   logger.syncTo(endpoints.uploadEndpointFmt(), deviceUid, options).begin();
-  loggerInitialized = true;
 
   EZLOG_INFO("DLF logger initialized");
 }
@@ -910,7 +862,7 @@ void sleepMonitorTask(void* args) {
 
           sleepCleanup();
           vTaskDelay(pdMS_TO_TICKS(100));
-          logger.waitForSyncCompletion();
+
           EZLOG_INFO("Resetting WiFiManager...");
           wifiConnector.clearCredentials();
           EZLOG_INFO("Rebooting device...");

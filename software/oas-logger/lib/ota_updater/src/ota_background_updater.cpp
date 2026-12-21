@@ -1,6 +1,6 @@
 #include "ota_updater/ota_background_updater.h"
 
-#include <WiFi.h>
+#include <dlflib/net/network_task.h>
 
 #include "EzLog.h"
 
@@ -11,53 +11,41 @@ OtaBackgroundUpdater::OtaBackgroundUpdater(const OtaUpdater::Config& cfg,
     : updater_(cfg), options_(opts) {}
 
 bool OtaBackgroundUpdater::begin() {
-  if (taskHandle_ != nullptr || staged_.load()) {
-    return true;
+  if (jobId_ >= 0) {
+    return true;  // already begun
   }
 
-  return xTaskCreate(taskEntry, "ota", 8192, this, 1, &taskHandle_) == pdPASS;
+  dlf::net::NetworkTask& networkTask{dlf::net::NetworkTask::instance()};
+  if (!networkTask.begin()) {
+    return false;
+  }
+
+  jobId_ =
+      networkTask.registerJob("ota", options_.priority, options_.maxDeferMs,
+                              [this] { return jobFn(); });
+  if (jobId_ < 0) {
+    return false;  // failed to register job
+  }
+
+  networkTask.scheduleJob(jobId_, options_.initialDelayMs);
+  return true;
 }
 
-void OtaBackgroundUpdater::taskEntry(void* arg) {
-  static_cast<OtaBackgroundUpdater*>(arg)->run();
-  vTaskDelete(nullptr);
-}
+bool OtaBackgroundUpdater::jobFn() {
+  const auto res{updater_.updateIfAvailable(/*rebootOnSuccess=*/false)};
 
-void OtaBackgroundUpdater::run() {
-  // Defer the first attempt if needed
-  if (options_.readyToStart && !options_.readyToStart()) {
-    EZLOG_INFO("[OTA] Deferring background update until ready");
-    while (!options_.readyToStart()) {
-      vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    EZLOG_INFO("[OTA] Ready, starting background update");
+  if (!res.ok || !res.updateApplied) {
+    // !res.ok means that the attempt failed, so try again in retryIntervalMs.
+    // res.ok but !res.updateApplied means that there was no update available,
+    // so check again for an update in recheckIntervalMs
+    dlf::net::NetworkTask::instance().scheduleJob(
+        jobId_, res.ok ? options_.recheckIntervalMs : options_.retryIntervalMs);
   }
 
-  while (true) {
-    if (WiFi.status() != WL_CONNECTED) {
-      vTaskDelay(pdMS_TO_TICKS(options_.wifiPollIntervalMs));
-      continue;
-    }
-
-    inProgress_ = true;
-    const auto res{updater_.updateIfAvailable(/*rebootOnSuccess=*/false)};
-    inProgress_ = false;
-    attempted_ = true;
-
-    if (options_.onResult) {
-      options_.onResult(res);
-    }
-
-    if (res.ok && res.updateApplied) {
-      // New firmware is set as the boot partition. End the task.
-      stagedBuildNumber_ = res.newBuildNumber;
-      staged_ = true;
-      return;
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(res.ok ? options_.recheckIntervalMs
-                                    : options_.retryIntervalMs));
+  if (options_.onResult) {
+    options_.onResult(res);
   }
+  return res.ok;
 }
 
 }  // namespace ota

@@ -55,8 +55,6 @@ using run_handle_t = int;
 class DLFLogger : public dlf::components::Component,
                   public dlf::components::ComponentRegistry {
  public:
-  enum LoggerEvents : uint32_t { RUN_COMPLETE = 1 };
-
   DLFLogger(fs::FS& fs, const char* fsDir = "/");
   ~DLFLogger() override;
 
@@ -94,22 +92,6 @@ class DLFLogger : public dlf::components::Component,
 
   DLFLogger& syncTo(const char* endpoint, const char* deviceUid,
                     const dlf::components::UploaderComponent::Options& options);
-
-  void waitForSyncCompletion();
-
-  /**
-   * Whether the uploader has finished its first sync pass since boot. True if
-   * there is no uploader component.
-   */
-  bool isInitialSyncComplete();
-
-  EventBits_t waitForRunComplete(TickType_t ticksToWait = portMAX_DELAY) {
-    if (!loggerEventGroup_) {
-      return 0;
-    }
-    return xEventGroupWaitBits(loggerEventGroup_, RUN_COMPLETE, pdTRUE, pdTRUE,
-                               ticksToWait);
-  }
 
   /**
    * Whether any run is active.
@@ -168,8 +150,6 @@ class DLFLogger : public dlf::components::Component,
   std::vector<std::unique_ptr<dlf::datastream::AbstractStream>> streams_;
   fs::FS& fs_;
   char fsDir_[128];
-  // Used to signal that a new run is available
-  EventGroupHandle_t loggerEventGroup_{nullptr};
   // Guards runs_ and the lifetime of each Run
   SemaphoreHandle_t runsMutex_{nullptr};
 };
