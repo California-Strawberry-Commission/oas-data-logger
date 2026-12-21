@@ -26,7 +26,7 @@ constexpr uint32_t PORTAL_CONNECT_TIMEOUT_SECS{20};
 // RETRY_CONNECT_TIMEOUT_MS.
 constexpr uint32_t BLOCKING_POLL_TIMEOUT_MS{20000};
 
-constexpr uint32_t POLL_TASK_STACK_BYTES{8192};
+constexpr uint32_t POLL_TASK_STACK_BYTES{4096};
 constexpr UBaseType_t POLL_TASK_PRIORITY{2};
 
 // Owns the credential store, the config portal and AP selection.
