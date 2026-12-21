@@ -4,6 +4,7 @@
 #include <FS.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <vector>
@@ -20,9 +21,15 @@ class Run {
       const std::vector<std::unique_ptr<dlf::datastream::AbstractStream>>&
           streams,
       std::chrono::microseconds tickInterval, const Encodable& meta);
+  ~Run();
+
+  // The sampler and flusher tasks hold a pointer to this object
+  Run(const Run&) = delete;
+  Run& operator=(const Run&) = delete;
 
   /**
-   * End the run. Cleans up and closes out log files.
+   * End the run. Cleans up and closes out log files. Does nothing if the run
+   * is already closed.
    */
   void close();
 
@@ -32,23 +39,21 @@ class Run {
     return static_cast<float>(millis() - startMillis_) / 1000.0f;
   }
 
-  /**
-   * Force a manual flush of log files.
-   */
-  void flushLogFiles();
-
-  /**
-   * Acquire locks on all log files.
-   */
-  void lockAllLogFiles();
-
-  /**
-   * Release locks on all log files.
-   */
-  void unlockAllLogFiles();
-
  private:
-  static void taskSampler(void* arg);
+  static void samplerTask(void* arg);
+
+  /**
+   * Writes the data buffered by every LogFile to the SD card, until
+   * stopFlusher() is called. Then writes out all remaining data and exits.
+   */
+  static void flusherTask(void* arg);
+
+  /**
+   * Tells the flusher task to write out all remaining data and exit, and waits
+   * until it has. Call only after the sampler task has exited, so no more data
+   * is buffered after the final write.
+   */
+  void stopFlusher();
 
   void createLockfile();
 
@@ -56,46 +61,27 @@ class Run {
 
   void createLogfile(dlf_stream_type_e t);
 
+  /**
+   * Closes the log files, then deletes the run directory and the files in it,
+   * if it exists. Only call when no sampler or flusher task is running.
+   */
+  void removeRunDir();
+
   char uuid_[37];
   uint32_t startMillis_;
   fs::FS& fs_;
   char runDir_[128];
   char lockfilePath_[128];
-  volatile dlf_file_state_e status_{UNINITIALIZED};
-  SemaphoreHandle_t syncSemaphore_;
+  std::atomic<dlf_file_state_e> status_{UNINITIALIZED};
+  // Given by the sampler task when it exits
+  SemaphoreHandle_t samplerDoneSemaphore_{nullptr};
+  // Given by the flusher task when it exits
+  SemaphoreHandle_t flusherDoneSemaphore_{nullptr};
+  TaskHandle_t flusherTask_{nullptr};
+  std::atomic<bool> stopFlusher_{false};
   std::chrono::microseconds tickInterval_;
   const std::vector<std::unique_ptr<dlf::datastream::AbstractStream>>& streams_;
   std::vector<std::unique_ptr<LogFile>> logFiles_;
-};
-
-/**
- * RAII guard for locking and unlocking all LogFile mutexes for a specific Run.
- */
-class RunLogFilesLock {
- public:
-  explicit RunLogFilesLock(Run* run) : run_(run) {
-    if (run_) {
-      run_->lockAllLogFiles();
-    }
-  }
-
-  // Non-copyable
-  RunLogFilesLock(const RunLogFilesLock&) = delete;
-  RunLogFilesLock& operator=(const RunLogFilesLock&) = delete;
-
-  // Movable
-  RunLogFilesLock(RunLogFilesLock&& other) noexcept : run_(other.run_) {
-    other.run_ = nullptr;
-  }
-
-  ~RunLogFilesLock() {
-    if (run_) {
-      run_->unlockAllLogFiles();
-    }
-  }
-
- private:
-  Run* run_;
 };
 
 }  // namespace dlf

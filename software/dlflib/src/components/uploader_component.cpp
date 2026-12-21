@@ -36,12 +36,6 @@ bool UploaderComponent::begin() {
     DLFLIB_LOG_ERROR("[UploaderComponent] Failed to create syncEvent_");
     return false;
   }
-  uploadMutex_ = xSemaphoreCreateMutex();
-  if (uploadMutex_ == nullptr) {
-    DLFLIB_LOG_ERROR("[UploaderComponent] Failed to create uploadMutex_");
-    return false;
-  }
-
   // Initial states
   if (WiFi.status() == WL_CONNECTED) {
     xEventGroupSetBits(wifiEvent_, WLAN_READY);
@@ -58,18 +52,9 @@ bool UploaderComponent::begin() {
                          std::placeholders::_1, std::placeholders::_2),
                ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
-  if (xTaskCreate(syncTask, "sync", 8192, this, 2, NULL) != pdPASS) {
-    DLFLIB_LOG_ERROR("[UploaderComponent] Failed to create sync task");
+  if (xTaskCreate(uploadTask, "upload", 8192, this, 2, NULL) != pdPASS) {
+    DLFLIB_LOG_ERROR("[UploaderComponent] Failed to create upload task");
     return false;
-  }
-
-  if (options_.partialRunUploadIntervalSecs > 0) {
-    if (xTaskCreate(partialRunUploadTask, "partial_run_upload", 8192, this, 2,
-                    NULL) != pdPASS) {
-      DLFLIB_LOG_ERROR(
-          "[UploaderComponent] Failed to create partial_run_upload task");
-      return false;
-    }
   }
 
   return true;
@@ -99,12 +84,24 @@ bool UploaderComponent::uploadRun(fs::File runDir, const char* runUuid,
     return false;
   }
 
-  // List files to be uploaded
+  // Open the files to be uploaded once, and use the same handles for the
+  // Content-Length and the body. A read handle's size is fixed when it is
+  // opened, so the body matches the Content-Length even if a file of an active
+  // run grows during the upload.
+  constexpr size_t MAX_FILES = 8;
+  fs::File files[MAX_FILES];
+  size_t numFiles = 0;
   DLFLIB_LOG_INFO("[UploaderComponent][uploadRun] Files to upload:");
   runDir.rewindDirectory();
   while (fs::File file = runDir.openNextFile()) {
+    if (numFiles >= MAX_FILES) {
+      DLFLIB_LOG_WARNING(
+          "[UploaderComponent][uploadRun] More than %zu files, skipping %s",
+          MAX_FILES, file.name());
+      continue;
+    }
     DLFLIB_LOG_INFO("  - %s (%d bytes)", file.name(), file.size());
-    file.close();
+    files[numFiles++] = file;
   }
 
   char uploadUrl[256];
@@ -151,13 +148,10 @@ bool UploaderComponent::uploadRun(fs::File runDir, const char* runUuid,
   contentLength += snprintf(NULL, 0, fieldTemplate, "isActive", isActiveStr);
 
   // Files
-  runDir.rewindDirectory();
-
-  while (fs::File file = runDir.openNextFile()) {
-    contentLength += snprintf(NULL, 0, fileTemplate, file.name());
-    contentLength += file.size();
+  for (size_t i = 0; i < numFiles; ++i) {
+    contentLength += snprintf(NULL, 0, fileTemplate, files[i].name());
+    contentLength += files[i].size();
     contentLength += 2;  // for trailing "\r\n" after file data
-    file.close();
   }
 
   contentLength += strlen(endBoundary);
@@ -193,11 +187,11 @@ bool UploaderComponent::uploadRun(fs::File runDir, const char* runUuid,
   //////////////////
   // Send file parts
   //////////////////
-  runDir.rewindDirectory();
   uint8_t buf[128];
   const size_t chunkSize = sizeof(buf);
 
-  while (fs::File file = runDir.openNextFile()) {
+  for (size_t i = 0; i < numFiles; ++i) {
+    fs::File& file = files[i];
     // Send file boundary
     client->printf(fileTemplate, file.name());
 
@@ -246,319 +240,346 @@ void UploaderComponent::waitForSyncCompletion() {
 }
 
 /**
- * This task scans the SD card to find completed runs that have not yet been
- * uploaded, and uploads their data.
+ * This task attempts to upload run data (both completed runs, and optionally
+ * currently active runs).
+ *
+ * 1. Waits for WiFi
+ * 2. At boot and after each run completes, uploads closed runs that have not
+ *    been uploaded yet (via uploadCompletedRuns)
+ * 3. Every partialRunUploadIntervalSecs (if > 0), uploads the data recorded so
+ *    far for each active run (via uploadActiveRuns)
+ * 4. Sleeps until the next partial upload is due or a run completes
  */
-void UploaderComponent::syncTask(void* arg) {
+void UploaderComponent::uploadTask(void* arg) {
   UploaderComponent* uploaderComponent = static_cast<UploaderComponent*>(arg);
   DLFLogger* logger = uploaderComponent->getComponent<DLFLogger>();
 
   if (!logger) {
     DLFLIB_LOG_ERROR(
-        "[UploaderComponent][syncTask] NO LOGGER. This should not happen. "
+        "[UploaderComponent][uploadTask] NO LOGGER. This should not happen. "
         "Terminating task");
     uploaderComponent->initialSyncComplete_ = true;
     vTaskDelete(NULL);
   }
 
+  const int partialUploadIntervalSecs =
+      uploaderComponent->options_.partialRunUploadIntervalSecs;
+  const bool partialUploadsEnabled = partialUploadIntervalSecs > 0;
+  const TickType_t partialUploadPeriod =
+      partialUploadsEnabled ? pdMS_TO_TICKS(partialUploadIntervalSecs * 1000)
+                            : 0;
+  if (partialUploadsEnabled) {
+    DLFLIB_LOG_INFO(
+        "[UploaderComponent][uploadTask] Partial upload interval: %d",
+        partialUploadIntervalSecs);
+  }
+
+  // Sync closed runs at boot
+  bool syncPending = true;
+  // The first partial upload occurs partialUploadIntervalSecs after the task
+  // starts
+  TickType_t nextPartialUpload = xTaskGetTickCount() + partialUploadPeriod;
+
   while (true) {
-    // Make sure SD is inserted and provided path is a dir
-    fs::File root = uploaderComponent->fs_.open(uploaderComponent->fsDir_);
-    if (!root) {
-      DLFLIB_LOG_ERROR(
-          "[UploaderComponent][syncTask] No storage found. Terminating task");
-      uploaderComponent->initialSyncComplete_ = true;
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      vTaskDelete(NULL);
-    }
-
-    if (!root.isDirectory()) {
-      DLFLIB_LOG_ERROR(
-          "[UploaderComponent][syncTask] Root is not dir. Terminating task");
-      root.close();
-      uploaderComponent->initialSyncComplete_ = true;
-      vTaskDelete(NULL);
-    }
-
     // Wait for wifi to be connected
     xEventGroupWaitBits(uploaderComponent->wifiEvent_, WLAN_READY, pdFALSE,
                         pdTRUE, portMAX_DELAY);
 
-    DLFLIB_LOG_INFO("[UploaderComponent][syncTask] WLAN ready");
-
-    xEventGroupClearBits(uploaderComponent->syncEvent_, SYNC_COMPLETE);
-
-    int numFailures = 0;
-    while (xEventGroupGetBits(uploaderComponent->wifiEvent_) & WLAN_READY &&
-           numFailures < 3) {
-      fs::File runDir = root.openNextFile();
-      if (!runDir) {
-        break;
+    // Upload completed runs (if needed)
+    if (syncPending) {
+      if (!uploadCompletedRuns(uploaderComponent)) {
+        DLFLIB_LOG_ERROR(
+            "[UploaderComponent][uploadTask] No usable storage. Terminating "
+            "task");
+        uploaderComponent->initialSyncComplete_ = true;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelete(NULL);
       }
+      syncPending = false;
+    }
 
-      // Skip syncing files, hidden dirs, and system volume information dir
-      if (!runDir.isDirectory() || runDir.name()[0] == '.' ||
-          !strcmp(runDir.name(), "System Volume Information")) {
-        runDir.close();
-        continue;
-      }
-
-      char runDirPath[128];
-      dlf::util::joinPath(runDirPath, sizeof(runDirPath),
-                          uploaderComponent->fsDir_, runDir.name());
-
-      // Detect lockfile (indicates an active run), upload marker file
-      // (indicates that the run has already been uploaded), and metafile
-      // (indicates that the run actually has been created)
-      bool lockfileFound = false;
-      bool uploadMarkerFound = false;
-      bool metafileFound = false;
-
-      while (fs::File file = runDir.openNextFile()) {
-        const bool isLockfile = !strcmp(file.name(), LOCKFILE_NAME);
-        const bool isUploadMarker =
-            !strcmp(file.name(), UPLOAD_MARKER_FILE_NAME);
-        const bool isMetafile = !strcmp(file.name(), METAFILE_NAME);
-        file.close();
-
-        if (isLockfile) {
-          lockfileFound = true;
-          break;
-        }
-        uploadMarkerFound = uploadMarkerFound || isUploadMarker;
-        metafileFound = metafileFound || isMetafile;
-      }
-
-      // Skip uploading active run
-      if (lockfileFound) {
-        DLFLIB_LOG_INFO(
-            "[UploaderComponent][syncTask] %s is active and/or incomplete. "
-            "Skipping",
-            runDirPath);
-        runDir.close();
-        continue;
-      }
-
-      // Skip run still being initialized
-      if (!metafileFound) {
-        DLFLIB_LOG_INFO(
-            "[UploaderComponent][syncTask] %s has no metafile (run may still "
-            "be initializing). Skipping",
-            runDirPath);
-        runDir.close();
-        continue;
-      }
-
-      // Skip (or delete) already uploaded run
-      if (uploadMarkerFound) {
-        if (uploaderComponent->options_.retentionMode ==
-            RetentionMode::DELETE) {
-          DLFLIB_LOG_INFO(
-              "[UploaderComponent][syncTask] %s has already been uploaded. "
-              "RetentionMode is DELETE. Deleting run data.",
-              runDirPath);
-          uploaderComponent->deleteRunDir(runDir, runDirPath);
-          continue;
-        } else {
-          DLFLIB_LOG_INFO(
-              "[UploaderComponent][syncTask] %s has already been uploaded. "
-              "Skipping.",
-              runDirPath);
-          runDir.close();
-          continue;
-        }
-      }
-
-      // Upload completed run that has not been uploaded yet
-      DLFLIB_LOG_INFO("[UploaderComponent][syncTask] Uploading: %s",
-                      runDir.name());
-
-      runDir.rewindDirectory();
-
-      bool uploadSuccess{false};
-      {
-        dlf::util::MutexLock uploadLock{uploaderComponent->uploadMutex_};
-        // Only one TLS session may exist at a time due to heap constraints.
-        // Skip upload if another session is holding the lock.
-        // Lock order: uploadMutex_ -> TLS session lock -> RunLogFilesLock
-        dlf::util::TlsSessionLock tlsLock{"UploaderComponent::syncTask",
-                                          uploaderComponent->usesTls(),
-                                          pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
-        if (tlsLock) {
-          uploadSuccess =
-              uploaderComponent->options_.enableChunkedUpload
-                  ? uploaderComponent->uploadRunChunked(runDir, runDir.name(),
-                                                        /*isActive=*/false,
-                                                        /*finalize=*/true)
-                  : uploaderComponent->uploadRun(runDir, runDir.name(),
-                                                 /*isActive=*/false);
-          // Free the TLS session before releasing the lock
-          uploaderComponent->stopClients();
-        }
-      }
-      if (!uploadSuccess) {
-        DLFLIB_LOG_ERROR("[UploaderComponent][syncTask] Upload failed");
-        runDir.close();
-        ++numFailures;
-        continue;
-      }
-
-      DLFLIB_LOG_INFO("[UploaderComponent][syncTask] Upload successful");
-      switch (uploaderComponent->options_.retentionMode) {
-        case RetentionMode::DELETE: {
-          DLFLIB_LOG_INFO(
-              "[UploaderComponent][syncTask] RetentionMode is DELETE. Deleting "
-              "run data for %s",
-              runDir.name());
-          uploaderComponent->deleteRunDir(runDir, runDirPath);
-          break;
-        }
-
-        case RetentionMode::MARK: {
-          // Add upload marker to indicate that this run has been uploaded
-          char markerFilePath[128];
-          dlf::util::joinPath(markerFilePath, sizeof(markerFilePath),
-                              runDirPath, UPLOAD_MARKER_FILE_NAME);
-          fs::File file =
-              uploaderComponent->fs_.open(markerFilePath, "w", true);
-          if (file) {
-            file.write(0);
-            file.close();
-          }
-          DLFLIB_LOG_INFO(
-              "[UploaderComponent][syncTask] RetentionMode is MARK. Marked %s "
-              "as uploaded",
-              runDir.name());
-          runDir.close();
-          break;
-        }
-
-        case RetentionMode::KEEP:
-        default:
-          runDir.close();
-          break;
+    // Upload active runs (if needed). Tick differences are compared as signed
+    // values so that this still works when the tick count wraps around.
+    if (partialUploadsEnabled &&
+        static_cast<int32_t>(xTaskGetTickCount() - nextPartialUpload) >= 0) {
+      uploadActiveRuns(uploaderComponent, logger);
+      nextPartialUpload += partialUploadPeriod;
+      // If the upload took longer than partialUploadPeriod, do the next upload
+      // in partialUploadPeriod from now.
+      if (static_cast<int32_t>(xTaskGetTickCount() - nextPartialUpload) >= 0) {
+        nextPartialUpload = xTaskGetTickCount() + partialUploadPeriod;
       }
     }
 
-    root.close();
-    DLFLIB_LOG_INFO("[UploaderComponent][syncTask] Done syncing (failures: %d)",
-                    numFailures);
-
-    xEventGroupSetBits(uploaderComponent->syncEvent_, SYNC_COMPLETE);
-    uploaderComponent->initialSyncComplete_ = true;
-
-    logger->waitForRunComplete();
+    // Sleep until the next partial upload should happen, or a run completes. If
+    // a run completed while this task was busy, RUN_COMPLETE is already set and
+    // this returns immediately.
+    TickType_t waitTicks = portMAX_DELAY;
+    if (partialUploadsEnabled) {
+      const int32_t ticksUntilNextPartialUpload =
+          static_cast<int32_t>(nextPartialUpload - xTaskGetTickCount());
+      waitTicks = ticksUntilNextPartialUpload > 0
+                      ? static_cast<TickType_t>(ticksUntilNextPartialUpload)
+                      : 0;
+    }
+    if (logger->waitForRunComplete(waitTicks) & DLFLogger::RUN_COMPLETE) {
+      syncPending = true;
+    }
   }
 }
 
-/**
- * This task attempts to upload data for currently active runs at a regular
- * interval.
- */
-void UploaderComponent::partialRunUploadTask(void* arg) {
-  UploaderComponent* uploaderComponent = static_cast<UploaderComponent*>(arg);
-  DLFLogger* logger = uploaderComponent->getComponent<DLFLogger>();
-
-  if (!logger) {
+bool UploaderComponent::uploadCompletedRuns(
+    UploaderComponent* uploaderComponent) {
+  // Make sure SD is inserted and provided path is a dir
+  fs::File root = uploaderComponent->fs_.open(uploaderComponent->fsDir_);
+  if (!root) {
     DLFLIB_LOG_ERROR(
-        "[UploaderComponent][partialRunUploadTask] NO LOGGER. This should not "
-        "happen. Terminating task");
-    vTaskDelete(NULL);
+        "[UploaderComponent][uploadCompletedRuns] No storage found");
+    return false;
   }
 
-  int intervalSecs = uploaderComponent->options_.partialRunUploadIntervalSecs;
-  if (intervalSecs <= 0) {
+  if (!root.isDirectory()) {
     DLFLIB_LOG_ERROR(
-        "[UploaderComponent][partialRunUploadTask] Invalid interval. "
-        "Terminating task");
-    vTaskDelete(NULL);
+        "[UploaderComponent][uploadCompletedRuns] Root is not dir");
+    root.close();
+    return false;
   }
-  const TickType_t period = pdMS_TO_TICKS(intervalSecs * 1000);
-  TickType_t lastWakeTime = xTaskGetTickCount();
 
-  DLFLIB_LOG_INFO(
-      "[UploaderComponent][partialRunUploadTask] Partial upload interval: %d",
-      intervalSecs);
-  while (true) {
-    // Block until desired interval has passed since the last loop. This also
-    // delays the first upload attempt by one interval after task start.
-    vTaskDelayUntil(&lastWakeTime, period);
+  xEventGroupClearBits(uploaderComponent->syncEvent_, SYNC_COMPLETE);
 
-    // Wait for wifi to be connected
-    xEventGroupWaitBits(uploaderComponent->wifiEvent_, WLAN_READY, pdFALSE,
-                        pdTRUE, portMAX_DELAY);
-    DLFLIB_LOG_INFO("[UploaderComponent][partialRunUploadTask] WLAN ready");
-
-    // Start partial run upload
-    for (run_handle_t h : logger->getActiveRuns()) {
-      Run* run = logger->getRun(h);
-      if (!run) {
-        DLFLIB_LOG_WARNING(
-            "[UploaderComponent][partialRunUploadTask] Invalid run handle. "
-            "Skipping");
-        continue;
-      }
-
-      DLFLIB_LOG_INFO(
-          "[UploaderComponent][partialRunUploadTask] Attempting upload for "
-          "active run %s",
-          run->uuid());
-
-      // Wait for any upload by syncTask to finish. Taken before locking the
-      // run's LogFiles so that SD card writes aren't blocked while waiting.
-      dlf::util::MutexLock uploadLock{uploaderComponent->uploadMutex_};
-
-      // Only one TLS session may exist at a time due to heap constraints.
-      // Lock order: uploadMutex_ -> TLS session lock -> RunLogFilesLock
-      dlf::util::TlsSessionLock tlsLock{
-          "UploaderComponent::partialRunUploadTask",
-          uploaderComponent->usesTls(), pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
-      if (!tlsLock) {
-        DLFLIB_LOG_WARNING(
-            "[UploaderComponent][partialRunUploadTask] TLS lock unavailable. "
-            "Skipping until next interval.");
-        continue;
-      }
-
-      // Manually flush the log files for the run. This updates the log file
-      // headers.
-      run->flushLogFiles();
-
-      // Acquire locks on run's LogFiles to avoid conflict with SD card writes
-      // when uploading.
-      RunLogFilesLock lock(run);
-
-      char runDirPath[128];
-      dlf::util::joinPath(runDirPath, sizeof(runDirPath),
-                          uploaderComponent->fsDir_, run->uuid());
-      fs::File runDir = uploaderComponent->fs_.open(runDirPath);
-      if (!runDir || !runDir.isDirectory()) {
-        DLFLIB_LOG_WARNING(
-            "[UploaderComponent][partialRunUploadTask] Invalid run dir %s. "
-            "Skipping.",
-            runDir.name());
-        continue;
-      }
-
-      bool uploadSuccess =
-          uploaderComponent->options_.enableChunkedUpload
-              ? uploaderComponent->uploadRunChunked(
-                    runDir, runDir.name(), /*isActive=*/true,
-                    /*finalize=*/false, run->elapsedSecs())
-              : uploaderComponent->uploadRun(runDir, runDir.name(),
-                                             /*isActive=*/true);
-      // Free the TLS session before releasing the lock
-      uploaderComponent->stopClients();
-      if (uploadSuccess) {
-        DLFLIB_LOG_INFO(
-            "[UploaderComponent][partialRunUploadTask] Upload successful");
-      } else {
-        DLFLIB_LOG_ERROR(
-            "[UploaderComponent][partialRunUploadTask] Upload failed");
-      }
-
-      runDir.close();
+  int numFailures = 0;
+  while (xEventGroupGetBits(uploaderComponent->wifiEvent_) & WLAN_READY &&
+         numFailures < 3) {
+    fs::File runDir = root.openNextFile();
+    if (!runDir) {
+      break;
     }
+
+    // Skip syncing files, hidden dirs, and system volume information dir
+    if (!runDir.isDirectory() || runDir.name()[0] == '.' ||
+        !strcmp(runDir.name(), "System Volume Information")) {
+      runDir.close();
+      continue;
+    }
+
+    char runDirPath[128];
+    dlf::util::joinPath(runDirPath, sizeof(runDirPath),
+                        uploaderComponent->fsDir_, runDir.name());
+
+    // Detect lockfile (indicates an active run), upload marker file
+    // (indicates that the run has already been uploaded), and metafile
+    // (indicates that the run actually has been created)
+    bool lockfileFound = false;
+    bool uploadMarkerFound = false;
+    bool metafileFound = false;
+
+    while (fs::File file = runDir.openNextFile()) {
+      const bool isLockfile = !strcmp(file.name(), LOCKFILE_NAME);
+      const bool isUploadMarker = !strcmp(file.name(), UPLOAD_MARKER_FILE_NAME);
+      const bool isMetafile = !strcmp(file.name(), METAFILE_NAME);
+      file.close();
+
+      if (isLockfile) {
+        lockfileFound = true;
+        break;
+      }
+      uploadMarkerFound = uploadMarkerFound || isUploadMarker;
+      metafileFound = metafileFound || isMetafile;
+    }
+
+    // Skip uploading active run
+    if (lockfileFound) {
+      DLFLIB_LOG_INFO(
+          "[UploaderComponent][uploadCompletedRuns] %s is active and/or "
+          "incomplete. Skipping",
+          runDirPath);
+      runDir.close();
+      continue;
+    }
+
+    // Skip run still being initialized
+    if (!metafileFound) {
+      DLFLIB_LOG_INFO(
+          "[UploaderComponent][uploadCompletedRuns] %s has no metafile (run "
+          "may "
+          "still be initializing). Skipping",
+          runDirPath);
+      runDir.close();
+      continue;
+    }
+
+    // Skip (or delete) already uploaded run
+    if (uploadMarkerFound) {
+      if (uploaderComponent->options_.retentionMode == RetentionMode::DELETE) {
+        DLFLIB_LOG_INFO(
+            "[UploaderComponent][uploadCompletedRuns] %s has already been "
+            "uploaded. RetentionMode is DELETE. Deleting run data.",
+            runDirPath);
+        uploaderComponent->deleteRunDir(runDir, runDirPath);
+        continue;
+      } else {
+        DLFLIB_LOG_INFO(
+            "[UploaderComponent][uploadCompletedRuns] %s has already been "
+            "uploaded. Skipping.",
+            runDirPath);
+        runDir.close();
+        continue;
+      }
+    }
+
+    // Upload completed run that has not been uploaded yet
+    DLFLIB_LOG_INFO("[UploaderComponent][uploadCompletedRuns] Uploading: %s",
+                    runDir.name());
+
+    runDir.rewindDirectory();
+
+    bool uploadSuccess{false};
+    {
+      // Only one TLS session may exist at a time due to heap constraints.
+      // Skip upload if another session is holding the lock.
+      dlf::util::TlsSessionLock tlsLock{
+          "UploaderComponent::uploadCompletedRuns",
+          uploaderComponent->usesTls(), pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+      if (tlsLock) {
+        uploadSuccess =
+            uploaderComponent->options_.enableChunkedUpload
+                ? uploaderComponent->uploadRunChunked(runDir, runDir.name(),
+                                                      /*isActive=*/false,
+                                                      /*finalize=*/true)
+                : uploaderComponent->uploadRun(runDir, runDir.name(),
+                                               /*isActive=*/false);
+        // Free the TLS session before releasing the lock
+        uploaderComponent->stopClients();
+      }
+    }
+    if (!uploadSuccess) {
+      DLFLIB_LOG_ERROR(
+          "[UploaderComponent][uploadCompletedRuns] Upload failed");
+      runDir.close();
+      ++numFailures;
+      continue;
+    }
+
+    DLFLIB_LOG_INFO(
+        "[UploaderComponent][uploadCompletedRuns] Upload successful");
+    switch (uploaderComponent->options_.retentionMode) {
+      case RetentionMode::DELETE: {
+        DLFLIB_LOG_INFO(
+            "[UploaderComponent][uploadCompletedRuns] RetentionMode is DELETE. "
+            "Deleting run data for %s",
+            runDir.name());
+        uploaderComponent->deleteRunDir(runDir, runDirPath);
+        break;
+      }
+
+      case RetentionMode::MARK: {
+        // Add upload marker to indicate that this run has been uploaded
+        char markerFilePath[128];
+        dlf::util::joinPath(markerFilePath, sizeof(markerFilePath), runDirPath,
+                            UPLOAD_MARKER_FILE_NAME);
+        fs::File file = uploaderComponent->fs_.open(markerFilePath, "w", true);
+        if (file) {
+          file.write(0);
+          file.close();
+        }
+        DLFLIB_LOG_INFO(
+            "[UploaderComponent][uploadCompletedRuns] RetentionMode is MARK. "
+            "Marked %s as uploaded",
+            runDir.name());
+        runDir.close();
+        break;
+      }
+
+      case RetentionMode::KEEP:
+      default:
+        runDir.close();
+        break;
+    }
+  }
+
+  root.close();
+  DLFLIB_LOG_INFO(
+      "[UploaderComponent][uploadCompletedRuns] Done syncing (failures: %d)",
+      numFailures);
+
+  xEventGroupSetBits(uploaderComponent->syncEvent_, SYNC_COMPLETE);
+  uploaderComponent->initialSyncComplete_ = true;
+  return true;
+}
+
+void UploaderComponent::uploadActiveRuns(UploaderComponent* uploaderComponent,
+                                         DLFLogger* logger) {
+  if (!logger->hasActiveRun()) {
+    return;
+  }
+
+  // Only one TLS session may exist at a time due to heap constraints.
+  // Skip upload if another session is holding the lock.
+  dlf::util::TlsSessionLock tlsLock{"UploaderComponent::uploadActiveRuns",
+                                    uploaderComponent->usesTls(),
+                                    pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
+
+  if (!tlsLock) {
+    DLFLIB_LOG_WARNING(
+        "[UploaderComponent][uploadActiveRuns] TLS lock unavailable. "
+        "Skipping until next interval.");
+    return;
+  }
+
+  // Get UUID and elapsedSecs for each active run
+  char uuids[MAX_ACTIVE_RUNS][37];
+  float elapsedSecs[MAX_ACTIVE_RUNS];
+  size_t numActiveRuns = 0;
+  logger->forEachActiveRun([&](Run& run) {
+    if (numActiveRuns < MAX_ACTIVE_RUNS) {
+      snprintf(uuids[numActiveRuns], sizeof(uuids[numActiveRuns]), "%s",
+               run.uuid());
+      elapsedSecs[numActiveRuns] = run.elapsedSecs();
+      numActiveRuns++;
+    }
+  });
+
+  // Note that no file locks are needed when uploading, since the only file
+  // writer (the flusher task) only appends to the files past the size a read
+  // handle captures when opened, while the upload will only read up to that
+  // size. If the run closes during the upload, its directory stays in place,
+  // since only uploadCompletedRuns deletes run directories, and it runs in the
+  // same task (uploadTask).
+  for (size_t i = 0; i < numActiveRuns; ++i) {
+    DLFLIB_LOG_INFO(
+        "[UploaderComponent][uploadActiveRuns] Attempting upload for "
+        "active run %s",
+        uuids[i]);
+
+    char runDirPath[128];
+    dlf::util::joinPath(runDirPath, sizeof(runDirPath),
+                        uploaderComponent->fsDir_, uuids[i]);
+    fs::File runDir = uploaderComponent->fs_.open(runDirPath);
+    if (!runDir || !runDir.isDirectory()) {
+      DLFLIB_LOG_WARNING(
+          "[UploaderComponent][uploadActiveRuns] Invalid run dir %s. "
+          "Skipping.",
+          runDirPath);
+      continue;
+    }
+
+    bool uploadSuccess =
+        uploaderComponent->options_.enableChunkedUpload
+            ? uploaderComponent->uploadRunChunked(
+                  runDir, runDir.name(), /*isActive=*/true,
+                  /*finalize=*/false, elapsedSecs[i])
+            : uploaderComponent->uploadRun(runDir, runDir.name(),
+                                           /*isActive=*/true);
+    // Free the TLS session before releasing the lock
+    uploaderComponent->stopClients();
+    if (uploadSuccess) {
+      DLFLIB_LOG_INFO(
+          "[UploaderComponent][uploadActiveRuns] Upload successful");
+    } else {
+      DLFLIB_LOG_ERROR("[UploaderComponent][uploadActiveRuns] Upload failed");
+    }
+
+    runDir.close();
   }
 }
 

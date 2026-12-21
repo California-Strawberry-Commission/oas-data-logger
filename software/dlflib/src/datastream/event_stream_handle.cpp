@@ -7,7 +7,7 @@
 namespace dlf::datastream {
 
 EventStreamHandle::EventStreamHandle(EventStream* stream, dlf_stream_idx_t idx)
-    : AbstractStreamHandle(stream, idx) {}
+    : AbstractStreamHandle(stream, idx), dataBuffer_(stream->dataSize()) {}
 
 size_t EventStreamHandle::currentHash() {
   return fnv_32_buf(stream->dataSource(), stream->dataSize(), FNV1_32_INIT);
@@ -50,8 +50,7 @@ size_t EventStreamHandle::encodeInto(StreamBufferHandle_t buf,
   // is not enough space in the stream buffer, skip this tick. On the next tick,
   // the write will be attempted again as the current hash will not have
   // changed.
-  const size_t required =
-      sizeof(dlf_event_stream_sample_t) + stream->dataSize();
+  const size_t required{sizeof(dlf_event_stream_sample_t) + stream->dataSize()};
   if (xStreamBufferSpacesAvailable(buf) < required) {
     DLFLIB_LOG_WARNING(
         "[EventStreamHandle] Buffer full, deferring write for stream %s",
@@ -61,13 +60,24 @@ size_t EventStreamHandle::encodeInto(StreamBufferHandle_t buf,
 
   if (stream->mutex()) {
     if (xSemaphoreTake(stream->mutex(), portMAX_DELAY) != pdTRUE) {
+      DLFLIB_LOG_ERROR(
+          "[EventStreamHandle] Failed to acquire mutex for stream %s",
+          stream->id());
       return 0;
     }
   }
 
-  // Update the hash so that available() will return false until the data
-  // changes again
-  hash_ = currentHash();
+  // Before calling xStreamBufferSend, copy the data out under the mutex
+  // so we don't hold the mutex for longer than necessary.
+  memcpy(dataBuffer_.data(), stream->dataSource(), dataBuffer_.size());
+
+  if (stream->mutex()) {
+    xSemaphoreGive(stream->mutex());
+  }
+
+  // Update the hash from the copy, so it matches the data being written, and
+  // available() returns false until the data changes again
+  hash_ = fnv_32_buf(dataBuffer_.data(), dataBuffer_.size(), FNV1_32_INIT);
 
   // Write event stream sample header
   dlf_event_stream_sample_t h;
@@ -76,14 +86,8 @@ size_t EventStreamHandle::encodeInto(StreamBufferHandle_t buf,
   xStreamBufferSend(buf, &h, sizeof(h), portMAX_DELAY);
 
   // Write event stream sample data
-  size_t written = xStreamBufferSend(buf, stream->dataSource(),
-                                     stream->dataSize(), portMAX_DELAY);
-
-  if (stream->mutex()) {
-    xSemaphoreGive(stream->mutex());
-  }
-
-  return written;
+  return xStreamBufferSend(buf, dataBuffer_.data(), dataBuffer_.size(),
+                           portMAX_DELAY);
 }
 
 }  // namespace dlf::datastream

@@ -14,6 +14,7 @@
 #include "dlflib/dlf_logfile.h"
 #include "dlflib/dlf_run.h"
 #include "dlflib/dlf_types.h"
+#include "dlflib/util/util.h"
 
 #define POLL(type_name)                                                        \
   DLFLogger& poll(                                                             \
@@ -110,9 +111,24 @@ class DLFLogger : public dlf::components::Component,
                                ticksToWait);
   }
 
-  std::vector<run_handle_t> getActiveRuns();
+  /**
+   * Whether any run is active.
+   */
+  bool hasActiveRun();
 
-  Run* getRun(run_handle_t h);
+  /**
+   * Calls fn(Run&) for each active run while holding runsMutex_, so the run
+   * cannot be stopped while fn runs. fn must not start or stop runs.
+   */
+  template <typename F>
+  void forEachActiveRun(F&& fn) {
+    dlf::util::MutexLock lock{runsMutex_};
+    for (auto& run : runs_) {
+      if (run) {
+        fn(*run);
+      }
+    }
+  }
 
  private:
   DLFLogger& watchInternal(const Encodable& value, const char* id,
@@ -154,6 +170,8 @@ class DLFLogger : public dlf::components::Component,
   char fsDir_[128];
   // Used to signal that a new run is available
   EventGroupHandle_t loggerEventGroup_{nullptr};
+  // Guards runs_ and the lifetime of each Run
+  SemaphoreHandle_t runsMutex_{nullptr};
 };
 
 }  // namespace dlf

@@ -11,6 +11,10 @@
 #include "dlflib/auth/request_signer.h"
 #include "dlflib/components/component.h"
 
+namespace dlf {
+class DLFLogger;
+}  // namespace dlf
+
 namespace dlf::components {
 
 // Progress file written to the run directory by uploadRunChunked to track which
@@ -112,8 +116,10 @@ class UploaderComponent : public Component {
     SYNC_COMPLETE = 1,
   };
 
-  static void syncTask(void* arg);
-  static void partialRunUploadTask(void* arg);
+  static void uploadTask(void* arg);
+  static bool uploadCompletedRuns(UploaderComponent* uploaderComponent);
+  static void uploadActiveRuns(UploaderComponent* uploaderComponent,
+                               DLFLogger* logger);
 
   // https://github.com/espressif/arduino-esp32/blob/master/libraries/WiFi/examples/WiFiClientEvents/WiFiClientEvents.ino
   void onWifiDisconnected(arduino_event_id_t event, arduino_event_info_t info);
@@ -159,10 +165,7 @@ class UploaderComponent : public Component {
   EventGroupHandle_t wifiEvent_;
   // Used to notify when sync is in progress/complete
   EventGroupHandle_t syncEvent_;
-  // Serializes uploads between syncTask and partialRunUploadTask, which share
-  // wifiClient_ and wifiClientSecure_
-  SemaphoreHandle_t uploadMutex_{nullptr};
-  // Set once syncTask finishes its first pass or terminates
+  // Set once uploadTask finishes its first sync pass or terminates
   std::atomic<bool> initialSyncComplete_{false};
 };
 

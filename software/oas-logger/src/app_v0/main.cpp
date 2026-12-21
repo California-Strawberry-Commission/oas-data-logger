@@ -54,6 +54,7 @@ const uint32_t TLS_DEFERRAL_MAX_WAIT_SECS{5 * 60};
 const bool ENABLE_CHUNKED_UPLOAD{true};
 const bool ENABLE_WIFI_RECONNECT{true};
 const int HEARTBEAT_INTERVAL_SECS{300};  // <= 0 means disabled
+const uint32_t GPS_TASK_STOP_TIMEOUT_MS{3000};
 
 // Testing overrides
 const bool WAIT_FOR_VALID_TIME{true};
@@ -75,6 +76,10 @@ const gpio_num_t PIN_SD_MOSI{USE_LEGACY_GPIO_CONFIG ? GPIO_NUM_33
 const gpio_num_t PIN_SD_MISO{USE_LEGACY_GPIO_CONFIG ? GPIO_NUM_32
                                                     : GPIO_NUM_22};
 const gpio_num_t PIN_SD_CS{GPIO_NUM_14};
+
+// SD
+const uint8_t SD_MAX_OPEN_FILES{8};
+
 // GPS
 const int I2C_ADDR_GPS{0x10};
 const gpio_num_t PIN_GPS_WAKE{GPIO_NUM_32};
@@ -148,6 +153,8 @@ struct GpsData {
 };
 GpsData gpsData{0.0, 0.0, 0.0, 0};
 SemaphoreHandle_t gpsDataMutex;
+std::atomic<bool> gpsTaskStopRequested{false};
+SemaphoreHandle_t gpsTaskDone;
 
 // WiFi RSSI data
 volatile int wifiRssi{0};  // no mutex needed since on ESP32, 32-bit aligned
@@ -209,7 +216,8 @@ void setup() {
 
   // Create mutex for GPS data protection
   gpsDataMutex = xSemaphoreCreateMutex();
-  if (gpsDataMutex == nullptr) {
+  gpsTaskDone = xSemaphoreCreateBinary();
+  if (gpsDataMutex == nullptr || gpsTaskDone == nullptr) {
     currentError = ErrorType::LOGGER_INIT_FAILED;
     transitionToState(SystemState::ERROR);
     return;
@@ -428,7 +436,7 @@ void handleWaitSdState() {
   SPI.setDataMode(SPI_MODE0);
   SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
 
-  if (SD.begin(PIN_SD_CS)) {
+  if (SD.begin(PIN_SD_CS, SPI, 4000000, "/sd", SD_MAX_OPEN_FILES)) {
     EZLOG_INFO("SD card connected");
     transitionToState(SystemState::WAIT_WIFI);
     return;
@@ -610,6 +618,8 @@ void handleWaitTimeState() {
     }
   }
 
+  gpsTaskStopRequested = false;
+  xSemaphoreTake(gpsTaskDone, 0);  // clear any stale signal
   xTaskCreate(gpsTask, "gps", 2560, NULL, 5, &gpsTaskHandle);
   // Initialize logger and start run
   initializeDLFLogger();
@@ -793,10 +803,20 @@ void disableGps() {
 
   EZLOG_INFO("Disabling GPS...");
 
-  // Delete GPS task if it exists
+  // Stop the GPS task if it exists. Note that we do not simply vTaskDelete it
+  // here since it could be holding gpsDataMutex, which would then never be
+  // released and would block the logger's sampler task forever.
   if (gpsTaskHandle != nullptr) {
-    EZLOG_INFO("Deleting GPS task...");
-    vTaskDelete(gpsTaskHandle);
+    EZLOG_INFO("Stopping GPS task...");
+    gpsTaskStopRequested = true;
+    if (xSemaphoreTake(gpsTaskDone, pdMS_TO_TICKS(GPS_TASK_STOP_TIMEOUT_MS)) !=
+        pdTRUE) {
+      // The task is still running and may still be using I2C, so leave the GPS
+      // enabled rather than closing I2C under it
+      EZLOG_ERROR("GPS task did not stop within %u ms",
+                  (unsigned)GPS_TASK_STOP_TIMEOUT_MS);
+      return;
+    }
     gpsTaskHandle = nullptr;
   }
 
@@ -826,7 +846,9 @@ bool hasUsbPower() {
  * Polls GPS data from I2C.
  */
 void gpsTask(void* args) {
-  while (true) {
+  EZLOG_INFO("[gpsTask] Started");
+
+  while (!gpsTaskStopRequested) {
     // Request up to 32 bytes of data (enough for a NMEA sentence) from GPS and
     // feed into TinyGPS++
     Wire.requestFrom(I2C_ADDR_GPS, 32);
@@ -851,6 +873,10 @@ void gpsTask(void* args) {
 
     vTaskDelay(pdMS_TO_TICKS(100));
   }
+
+  EZLOG_INFO("[gpsTask] Stopped");
+  xSemaphoreGive(gpsTaskDone);
+  vTaskDelete(NULL);
 }
 
 /**

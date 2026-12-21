@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "dlflib/datastream/abstract_stream_handle.h"
 #include "dlflib/datastream/event_stream.h"
 
@@ -19,6 +21,7 @@ class EventStreamHandle : public AbstractStreamHandle {
   size_t currentHash();
 
   size_t hash_ = 0;
+  std::vector<uint8_t> dataBuffer_;
 };
 
 }  // namespace dlf::datastream
