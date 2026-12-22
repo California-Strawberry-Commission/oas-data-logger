@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <dlflib/net/network_task.h>
 #include <dlflib/util/http.h>
 #include <dlflib/util/util.h>
 #include <esp_heap_caps.h>
@@ -11,8 +12,6 @@
 #include "reset_info.h"
 
 namespace {
-
-constexpr uint32_t TLS_LOCK_TIMEOUT_MS{15 * 1000};
 
 // RTC_NOINIT memory survives resets where the device stays powered (software
 // resets, panics), but contents are garbage after power off then power on. The
@@ -29,20 +28,19 @@ namespace device_health {
 HeartbeatClient::HeartbeatClient(const Config& cfg)
     : config_(cfg),
       signer_(cfg.deviceId, cfg.deviceSecret),
-      sendMutex_(xSemaphoreCreateMutex()),
       disconnectLog_(disconnectLogStorage),
       fileWriteIssueLog_(fileWriteIssueLogStorage),
       logLineLog_(logLineLogStorage) {}
 
-HeartbeatClient::~HeartbeatClient() {
-  if (sendMutex_ != nullptr) {
-    vSemaphoreDelete(sendMutex_);
-  }
-}
-
 bool HeartbeatClient::begin() {
-  if (sendMutex_ == nullptr || xTaskCreate(taskEntry, "heartbeat", 8192, this,
-                                           1, &taskHandle_) != pdPASS) {
+  dlf::net::NetworkTask& networkTask{dlf::net::NetworkTask::instance()};
+  if (!networkTask.begin()) {
+    return false;
+  }
+  jobId_ =
+      networkTask.registerJob("heartbeat", config_.priority, config_.maxDeferMs,
+                              [this] { return jobFn(); });
+  if (jobId_ < 0) {
     return false;
   }
 
@@ -58,6 +56,9 @@ bool HeartbeatClient::begin() {
       [this](ezlog::Level level, const char* file, uint16_t line,
              const char* msg) { recordLogLine(level, file, line, msg); },
       ezlog::Level::ERROR);
+
+  // First heartbeat. Runs once Wi-Fi is connected.
+  networkTask.scheduleJob(jobId_);
   return true;
 }
 
@@ -66,9 +67,7 @@ void HeartbeatClient::onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       // Wi-Fi connected. Send a heartbeat now.
       wifiConnected_ = true;
-      if (taskHandle_ != nullptr) {
-        xTaskNotifyGive(taskHandle_);
-      }
+      requestNow();
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
       // Wi-Fi disconnected. Also fired when a connection attempt fails.
@@ -119,41 +118,18 @@ void HeartbeatClient::recordLogLine(ezlog::Level level, const char* file,
   portEXIT_CRITICAL(&logLineLogMux_);
 }
 
-bool HeartbeatClient::sendNow() {
-  dlf::util::MutexLock lock{sendMutex_};
-  return WiFi.status() == WL_CONNECTED && send();
-}
-
-void HeartbeatClient::taskEntry(void* arg) {
-  static_cast<HeartbeatClient*>(arg)->run();
-  vTaskDelete(nullptr);
-}
-
-void HeartbeatClient::run() {
-  // Defer the first heartbeat until ready. Events recorded meanwhile are
-  // retained and sent with it.
-  if (config_.readyToSend && !config_.readyToSend()) {
-    EZLOG_INFO("[heartbeat] Deferring heartbeats until ready");
-    while (!config_.readyToSend()) {
-      vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    EZLOG_INFO("[heartbeat] Ready, starting heartbeats");
-  }
-  // Clear any notification left by a Wi-Fi connection during deferral. The
-  // first heartbeat is sent right below anyway, and a pending notification
-  // would make a skipped first heartbeat retry immediately instead of after
-  // intervalMs.
-  ulTaskNotifyTake(pdTRUE, 0);
-
-  while (true) {
-    sendNow();
-
-    // Wait for the next interval, or until woken by a Wi-Fi connection
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(config_.intervalMs));
+void HeartbeatClient::requestNow() {
+  if (jobId_ >= 0) {
+    dlf::net::NetworkTask::instance().scheduleJob(jobId_);
   }
 }
 
-bool HeartbeatClient::send() {
+bool HeartbeatClient::jobFn() {
+  // Schedule the next periodic heartbeat first, so that it is scheduled on
+  // every return path, including failures (the unacknowledged events are
+  // retried with it).
+  dlf::net::NetworkTask::instance().scheduleJob(jobId_, config_.intervalMs);
+
   const ResetInfo& reset{resetInfo()};
 
   // Disconnect events stay in the log until the heartbeat is acknowledged
@@ -258,16 +234,6 @@ bool HeartbeatClient::send() {
 
   // Send request
   const bool useHttps{strncmp(config_.endpoint, "https", 5) == 0};
-  // Only one TLS session may exist at a time due to heap constraints. Skip this
-  // heartbeat if another session is holding the lock. Unacknowledged events are
-  // retained and sent with the next heartbeat. Must be declared before the
-  // clients so that it is released after they are torn down.
-  dlf::util::TlsSessionLock tlsLock{"heartbeat", useHttps,
-                                    pdMS_TO_TICKS(TLS_LOCK_TIMEOUT_MS)};
-  if (!tlsLock) {
-    EZLOG_WARN("[heartbeat] Skipping heartbeat: TLS lock unavailable");
-    return false;
-  }
   auto wifiClient{dlf::util::createWiFiClient(useHttps, config_.caCert)};
   if (!wifiClient) {
     EZLOG_WARN("[heartbeat] Failed to create WiFi client");

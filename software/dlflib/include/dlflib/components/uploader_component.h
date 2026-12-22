@@ -38,12 +38,13 @@ class UploaderComponent : public Component {
     // validation is skipped (insecure).
     const char* caCert = nullptr;
     // Attempts to upload the active runs' data at a regular interval. <= 0
-    // disables partial run uploads.
-    int partialRunUploadIntervalSecs = 0;
-    // Enable the new chunked upload path.
-    bool enableChunkedUpload = false;
+    // disables active run uploads.
+    int activeRunsUploadIntervalSecs = 0;
     // Read timeout per chunk POST.
     int chunkUploadTimeoutMs = 10000;
+    // dlf::net::NetworkTask job priorities (lower runs first)
+    uint8_t completedRunsUploadJobPriority = 0;
+    uint8_t activeRunsUploadJobPriority = 20;
   };
 
   /**
@@ -61,15 +62,41 @@ class UploaderComponent : public Component {
   bool begin() override;
 
   /**
-   * Uploads all DLF files in a run directory as a single multipart/form-data
-   * POST request.
-   *
-   * @param runDir Open directory handle for the run to upload.
-   * @param runUuid UUID string identifying the run (used in the URL and auth).
-   * @param isActive Whether the run is still actively being recorded.
-   * @return true on success.
+   * Requests a pass over completed runs to upload. Called by DLFLogger when a
+   * run is stopped.
    */
-  bool uploadRun(fs::File runDir, const char* runUuid, bool isActive = false);
+  void onRunComplete();
+
+ private:
+  // Network job that uploads the next completed run of the current pass
+  // (starting a pass if none is in progress).
+  bool completedRunsUploadJobFn();
+  // Ends the current pass of uploading completed runs
+  void endCompletedRunsUploadPass();
+  // Network job that uploads the data so far of each active run
+  bool activeRunsUploadJobFn();
+
+  // Next chunk to upload for one file of a run
+  struct FileProgress {
+    uint32_t nextChunkNum{1};
+    uint32_t nextByteOffset{0};
+  };
+  // Persisted as-is in UPLOAD_PROGRESS_FILE, so the member order (and thus the
+  // file format) must not change: next chunk number and next byte offset for
+  // meta.dlf, polled.dlf, then event.dlf, as six uint32_t
+  struct UploadProgress {
+    FileProgress meta;
+    FileProgress polled;
+    FileProgress event;
+  };
+  static_assert(sizeof(UploadProgress) == 6 * sizeof(uint32_t),
+                "UploadProgress must match the progress file format");
+
+  WiFiClient* getWiFiClient(bool secure = true);
+  // Stops the WiFi clients, freeing any TLS session kept alive for reuse, so
+  // that the next network job has the heap.
+  void stopClients();
+  bool deleteRunDir(fs::File runDir, const char* runDirPath);
 
   /**
    * Uploads all available DLF data in a run directory using the resumable
@@ -81,6 +108,8 @@ class UploaderComponent : public Component {
    * server-side reassembly and database record creation. When finalize=false,
    * chunks are uploaded without finalizing, useful for incremental uploads
    * during an active run.
+   *
+   * Stops the WiFi clients (freeing the TLS session) before returning.
    *
    * @param runDir Open directory handle for the run to upload.
    * @param runUuid UUID string identifying the run (used in the URL and auth).
@@ -96,43 +125,6 @@ class UploaderComponent : public Component {
                         float durationS = 0.0f,
                         size_t maxChunkSize = 256 * 1024);
 
-  /**
-   * Blocks until the background sync task has finished uploading all pending
-   * completed runs.
-   */
-  void waitForSyncCompletion();
-
-  /**
-   * Whether the background sync task has finished its first pass (or
-   * terminated) since boot.
-   */
-  bool isInitialSyncComplete() const { return initialSyncComplete_.load(); }
-
- private:
-  enum WifiEvent {
-    WLAN_READY = 1,
-  };
-  enum SyncEvent {
-    SYNC_COMPLETE = 1,
-  };
-
-  static void uploadTask(void* arg);
-  static bool uploadCompletedRuns(UploaderComponent* uploaderComponent);
-  static void uploadActiveRuns(UploaderComponent* uploaderComponent,
-                               DLFLogger* logger);
-
-  // https://github.com/espressif/arduino-esp32/blob/master/libraries/WiFi/examples/WiFiClientEvents/WiFiClientEvents.ino
-  void onWifiDisconnected(arduino_event_id_t event, arduino_event_info_t info);
-  void onWifiConnected(arduino_event_id_t event, arduino_event_info_t info);
-  WiFiClient* getWiFiClient(bool secure = true);
-  bool usesTls() const { return strncmp(endpointFmt_, "https", 5) == 0; }
-  // Stops the WiFi clients, freeing any TLS session kept alive for reuse. Call
-  // before releasing the TLS session lock.
-  void stopClients();
-  WiFiClient* connectToEndpoint(const char* url, int maxRetries = 3,
-                                uint32_t retryDelayMs = 500);
-  bool deleteRunDir(fs::File runDir, const char* runDirPath);
-
   // Chunked upload helpers
   bool sendChunk(HTTPClient& http, const char* runUuid, uint32_t chunkNumber,
                  fs::File& file, size_t chunkBytes, bool isActive,
@@ -140,19 +132,9 @@ class UploaderComponent : public Component {
   bool sendFinalizeRequest(const char* finalizeUrl, const char* runUuid,
                            bool isActive);
   bool loadUploadProgress(const char* progressFilePath,
-                          uint32_t& metaNextChunkNum,
-                          uint32_t& metaNextByteOffset,
-                          uint32_t& polledNextChunkNum,
-                          uint32_t& polledNextByteOffset,
-                          uint32_t& eventNextChunkNum,
-                          uint32_t& eventNextByteOffset);
+                          UploadProgress& progress);
   bool saveUploadProgress(const char* progressFilePath,
-                          uint32_t metaNextChunkNum,
-                          uint32_t metaNextByteOffset,
-                          uint32_t polledNextChunkNum,
-                          uint32_t polledNextByteOffset,
-                          uint32_t eventNextChunkNum,
-                          uint32_t eventNextByteOffset);
+                          const UploadProgress& progress);
 
   std::unique_ptr<WiFiClient> wifiClient_;
   std::unique_ptr<WiFiClientSecure> wifiClientSecure_;
@@ -161,12 +143,15 @@ class UploaderComponent : public Component {
   char fsDir_[128];
   char endpointFmt_[256];
   Options options_;
-  // Used to notify when WiFi connected/disconnected
-  EventGroupHandle_t wifiEvent_;
-  // Used to notify when sync is in progress/complete
-  EventGroupHandle_t syncEvent_;
-  // Set once uploadTask finishes its first sync pass or terminates
-  std::atomic<bool> initialSyncComplete_{false};
+  DLFLogger* logger_{nullptr};
+  // dlf::net::NetworkTask job ids
+  int completedRunsUploadJob_{-1};
+  int activeRunsUploadJob_{-1};
+  fs::File completedRunsUploadRoot_;
+  int completedRunsUploadFailures_{0};
+  // Set when a run completes, so that another pass follows the current one
+  // (which may already have skipped that run while it was active)
+  std::atomic<bool> completedRunsUploadRequested_{false};
 };
 
 }  // namespace dlf::components

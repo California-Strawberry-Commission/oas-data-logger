@@ -52,11 +52,10 @@ void restart(AppResetReason reason) {
   ESP.restart();
 }
 
-bool sendHeartbeat() {
-  if (!heartbeatClient) {
-    return false;
+void requestHeartbeat() {
+  if (heartbeatClient) {
+    heartbeatClient->requestNow();
   }
-  return heartbeatClient->sendNow();
 }
 
 }  // namespace device_health

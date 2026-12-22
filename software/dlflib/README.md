@@ -161,7 +161,7 @@ The user-facing class. Holds the stream registrations (`poll()`/`watch()` calls)
 
 ### `Run`
 
-Created by `startRun()`. Picks a UUID, creates the run directory and `LOCK` file, instantiates `LogFile`s, and runs two FreeRTOS tasks: the tick loop, which fires at `tick_base_us` intervals and triggers sampling on each `LogFile`, and a flusher task, which drains every `LogFile`'s buffer to the SD card. On `stopRun()`, it flushes all log files, removes the `LOCK` file, and signals `RUN_COMPLETE`.
+Created by `startRun()`. Picks a UUID, creates the run directory and `LOCK` file, instantiates `LogFile`s, and runs two FreeRTOS tasks: the tick loop, which fires at `tick_base_us` intervals and triggers sampling on each `LogFile`, and a flusher task, which drains every `LogFile`'s buffer to the SD card. On `stopRun()`, it flushes all log files, removes the `LOCK` file, and notifies the `UploaderComponent` (if any) so that it uploads the completed run. The uploader runs its uploads as jobs on `dlf::net::NetworkTask`, a single task that runs all network work one job at a time in priority order.
 
 ### `LogFile`
 
